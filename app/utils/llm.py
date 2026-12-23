@@ -1,63 +1,57 @@
 import requests
-import json
-from typing import Optional, Dict, Any
+
+
+class LLMError(Exception):
+    """Raised when the local LLM cannot give a usable answer"""
 
 
 class LocalLLM:
     """Local LLM using Ollama"""
-    
-    def __init__(self, model: str = "llama3.2:3b", base_url: str = "http://localhost:11434"):
+
+    def __init__(self, model: str = "qwen2.5-coder:7b", base_url: str = "http://localhost:11434"):
         self.model = model
         self.base_url = base_url
-        self.api_url = f"{base_url}/api/generate"
-        
-    def generate(self, prompt: str, temperature: float = 0.7, max_tokens: int = 1000) -> str:
-        """Generate text using local LLM"""
+
+    def test_connection(self) -> bool:
+        """Check that Ollama is running and the model is installed"""
         try:
-            payload = {
-                "model": self.model,
-                "prompt": prompt,
+            response = requests.get(f"{self.base_url}/api/tags", timeout=5)
+            response.raise_for_status()
+            installed = [m["name"] for m in response.json().get("models", [])]
+        except requests.exceptions.RequestException as e:
+            print(f"   Cannot reach Ollama at {self.base_url}: {e}")
+            return False
+
+        if self.model not in installed:
+            print(f"   Model not installed. Run: ollama pull {self.model}")
+            return False
+        return True
+
+    def generate(self, prompt: str, temperature: float = 0.7, max_tokens: int = 4000) -> str:
+        """Generate text using the local LLM. Raises LLMError if it fails."""
+        payload = {
+            "model": self.model,
+            "prompt": prompt,
+            "stream": False,
+            "options": {
                 "temperature": temperature,
                 "num_predict": max_tokens,
-                "stream": False
-            }
-            
-            response = requests.post(self.api_url, json=payload, timeout=60)
-            
-            if response.status_code == 200:
-                result = response.json()
-                return result.get("response", "")
-            else:
-                print(f"Error: LLM returned status {response.status_code}")
-                return ""
-                
-        except requests.exceptions.ConnectionError:
-            print(f"Error: Cannot connect to Ollama at {self.base_url}")
-            return ""
-        except Exception as e:
-            print(f"Error generating text: {e}")
-            return ""
-    
-    def generate_with_context(self, prompt: str, context: str, temperature: float = 0.7) -> str:
-        """Generate with additional context"""
-        full_prompt = f"Context: {context}\n\n{prompt}"
-        return self.generate(full_prompt, temperature)
+                "num_ctx": 8192,  # prompt and answer share this space
+            },
+        }
 
+        try:
+            response = requests.post(f"{self.base_url}/api/generate", json=payload, timeout=300)
+            response.raise_for_status()
+            result = response.json()
+        except requests.exceptions.RequestException as e:
+            raise LLMError(f"Ollama request failed: {e}") from e
 
-def test_ollama_connection():
-    """Test if Ollama is available"""
-    try:
-        response = requests.get("http://localhost:11434/api/tags", timeout=5)
-        if response.status_code == 200:
-            models = response.json().get("models", [])
-            if models:
-                model_names = [m['name'] for m in models]
-                print(f"✅ Ollama is running with models: {model_names}")
-                return True
-        return False
-    except:
-        return False
+        # A cut-off answer would leave half a file, so never return it
+        if result.get("done_reason") == "length":
+            raise LLMError("The LLM answer was cut off because it was too long")
 
-
-if __name__ == "__main__":
-    test_ollama_connection()
+        text = result.get("response", "")
+        if not text.strip():
+            raise LLMError("The LLM returned an empty answer")
+        return text
