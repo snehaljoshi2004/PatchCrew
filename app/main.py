@@ -1,9 +1,7 @@
-"""PatchCrew in the terminal. For the web page run: streamlit run app/web_ui.py"""
-
 import sys
 
 from agents.explainer import format_report
-from agents.reviewer import format_issues
+from agents.reviewer import format_issues, serious_issues
 from crew import CREW_ERRORS, PatchCrew
 
 
@@ -11,6 +9,10 @@ def show(result: dict) -> None:
     if result["kind"] == "repo":
         print(format_report(result["name"], result["facts"]))
         print(format_issues(result["issues"]))
+        if result["reported"]:
+            print("\nOpen issues on GitHub:")
+            for issue in result["reported"]:
+                print(f"   #{issue['number']} {issue['title']}")
         return
     issue = result["issue"]
     print(f"\nIssue #{issue['number']} ({issue['state']}): {issue['title']}")
@@ -18,6 +20,48 @@ def show(result: dict) -> None:
     for item in result["relevant_files"][:5]:
         print(f"   {item['file']}")
     print(f"\n{result['analysis']}")
+
+
+def show_fix(result: dict) -> None:
+    if not result["fixed"]:
+        print(f"\nNot fixed. {result['reason']}")
+        return
+    print("\n" + "=" * 60 + "\nProposed change\n" + "=" * 60)
+    print(result["diff"])
+    print("\nChecked:")
+    for line in result["proof"]:
+        print(f"   - {line}")
+    if result["unproven"]:
+        print("Not checked:")
+        for line in result["unproven"]:
+            print(f"   - {line}")
+    print("\nNothing has been changed on GitHub.")
+
+
+def choose(result: dict) -> list:
+    """The problems that can be fixed, with the text the user types to choose them"""
+    if result["kind"] == "issue":
+        return [(f"#{result['issue']['number']}", result["issue"])]
+    found = [(str(n), issue) for n, issue in enumerate(serious_issues(result["issues"]), 1)]
+    return found + [(f"#{issue['number']}", issue) for issue in result["reported"]]
+
+
+def fix_problems(crew: PatchCrew, result: dict) -> None:
+    problems = dict(choose(result))
+    if not problems:
+        return
+    example = next(iter(problems))
+    while True:
+        answer = input(f"\nWhich problem should be fixed? (for example {example}, or Enter to go back): ").strip()
+        if not answer:
+            return
+        if answer not in problems:
+            print("There is no problem with that number")
+            continue
+        try:
+            show_fix(crew.fix(problems[answer]))
+        except CREW_ERRORS as e:
+            print(f"Error: {e}")
 
 
 def main():
@@ -30,17 +74,23 @@ def main():
         sys.exit(f"Error: {e}")
 
     print("Paste a GitHub repository URL to get it explained and checked, or an issue URL to find its cause.")
-    while True:
-        try:
+    try:
+        while True:
             url = input("\nGitHub URL (or 'exit'): ").strip()
             if url.lower() == "exit":
                 break
-            if url:
-                show(crew.process(url))
-        except CREW_ERRORS as e:
-            print(f"Error: {e}")
-        except (KeyboardInterrupt, EOFError):
-            break
+            if not url:
+                continue
+            try:
+                result = crew.open(url)
+                show(result)
+                fix_problems(crew, result)
+            except CREW_ERRORS as e:
+                print(f"Error: {e}")
+    except (KeyboardInterrupt, EOFError):
+        pass
+    finally:
+        crew.close()
     print("\nGoodbye!")
 
 

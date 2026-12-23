@@ -62,6 +62,22 @@ class RepoScanner:
     def read(self, path: str) -> str:
         return (self.root / path).read_text(encoding="utf-8-sig", errors="replace")
 
+    def read_exact(self, path: str) -> str:
+        """Read a file that will be changed. Fails instead of losing characters."""
+        try:
+            return (self.root / path).read_bytes().decode("utf-8-sig").replace("\r\n", "\n")
+        except UnicodeDecodeError as e:
+            raise ValueError(f"{path} is not saved as UTF-8, so PatchCrew cannot change it safely") from e
+
+    def write_exact(self, root: Path, path: str, text: str) -> None:
+        """Write a file with the line endings and marks that the original has"""
+        original = (self.root / path).read_bytes() if path in self.files else b""
+        if b"\r\n" in original:
+            text = text.replace("\n", "\r\n")
+        mark = b"\xef\xbb\xbf" if original.startswith(b"\xef\xbb\xbf") else b""
+        (root / path).parent.mkdir(parents=True, exist_ok=True)
+        (root / path).write_bytes(mark + text.encode("utf-8"))
+
     # ---------- Python files ----------
 
     def _parse(self, path: str) -> Dict:

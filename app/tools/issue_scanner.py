@@ -84,10 +84,12 @@ class IssueScanner:
         )
 
     def _add(self, severity: str, title: str, file: Optional[str] = None, line: Optional[int] = None,
-             detail: str = "", rule: str = "", reference: str = "", stops_file: bool = False) -> None:
+             detail: str = "", rule: str = "", reference: str = "", stops_file: bool = False,
+             new_files: Optional[Dict[str, str]] = None) -> None:
         self.issues.append({
             "severity": severity, "title": title, "file": file, "line": line,
             "detail": detail, "rule": rule, "reference": reference, "stops_file": stops_file,
+            "new_files": new_files,  # the exact fix, when the check already knows it
         })
 
     # ---------- Imports ----------
@@ -162,11 +164,43 @@ class IssueScanner:
             return
         known = {f[:-3].replace("/", ".").removesuffix(".__init__") for f in self.scanner.python if f != path}
         full = [".".join([*b.parts, *parts]) for b in bases]
-        close = [m for name in full for m in difflib.get_close_matches(name, known, n=1, cutoff=0.85)]
-        hint = f"Did you mean {close[0]}?" if close else ""
+        found = []
+        for base, name in zip(bases, full):
+            prefix = "".join(f"{p}." for p in base.parts)
+            found += [m.removeprefix(prefix) for m in difflib.get_close_matches(name, known, n=1, cutoff=0.85) if m.startswith(prefix)]
+        hint, new_files = "", None
+        if found:
+            # The same module can be written in several ways; keep the one the author uses
+            right = max(found, key=lambda m: difflib.SequenceMatcher(None, module, m).ratio())
+            hint = f"Did you mean {right}?"
+            new_files = self._change_line(path, line, module, right)
         effect = "The file crashes as soon as it is used." if at_start else "The function crashes when it is called."
         self._add("high", f"Imports {module}, which does not exist", path, line,
-                  f"{effect} {hint}".strip(), "broken-import", stops_file=at_start)
+                  f"{effect} {hint}".strip(), "broken-import", stops_file=at_start, new_files=new_files)
+
+    def _change_line(self, path: str, line: int, old: str, new: str) -> Optional[Dict[str, str]]:
+        try:
+            lines = self.scanner.read_exact(path).split("\n")
+        except ValueError:
+            return None
+        if old not in lines[line - 1]:
+            return None
+        lines[line - 1] = lines[line - 1].replace(old, new, 1)
+        return {path: "\n".join(lines)}
+
+    def _add_import(self, path: str, statement: str, module: Optional[str] = None) -> Optional[Dict[str, str]]:
+        """Add an import below the last one, or below the one that already uses this module"""
+        imports = [n for n in self.scanner.trees[path].body if isinstance(n, (ast.Import, ast.ImportFrom))]
+        if module:
+            imports = [n for n in imports if isinstance(n, ast.ImportFrom) and n.module == module and not n.level]
+        if not imports:
+            return None
+        try:
+            lines = self.scanner.read_exact(path).split("\n")
+        except ValueError:
+            return None
+        lines.insert(imports[-1].end_lineno, statement)
+        return {path: "\n".join(lines)}
 
     def _is_generated(self, bases: List[Path], parts: List[str]) -> bool:
         """Files listed in .gitignore, such as _version.py, are made later and are not missing"""
@@ -205,7 +239,8 @@ class IssueScanner:
         names = ", ".join(sorted(missing, key=str.lower))
         if self.packages is None:
             self._add("medium", "There is no requirements.txt",
-                      detail=f"Nobody can tell what to install. The code uses: {names}", rule="no-requirements")
+                      detail=f"Nobody can tell what to install. The code uses: {names}", rule="no-requirements",
+                      new_files={"requirements.txt": "\n".join(sorted(missing, key=str.lower)) + "\n"})
         else:
             self._add("medium", f"Packages that are used but not in the requirements: {names}",
                       detail="Some may be installed together with another package, but nothing guarantees that.",
@@ -288,9 +323,10 @@ class IssueScanner:
             broken = rule in ("invalid-syntax", "E999")
             severity = "high" if broken or rule.startswith(RUFF_HIGH) else "low" if rule in RUFF_LOW else "medium"
             title = f"Python cannot read this file: {item['message']}" if broken else item["message"]
-            detail = self._missing_name(path, item["message"]) if rule == "F821" else ""
+            detail, new_files = self._missing_name(path, item["message"]) if rule == "F821" else ("", None)
             reference = "" if broken or severity == "low" else self._ruff_reference(rule)
-            self._add(severity, title, path, item["location"]["row"], detail, rule, reference, stops_file=broken)
+            self._add(severity, title, path, item["location"]["row"], detail, rule, reference, stops_file=broken,
+                      new_files=new_files)
 
     def _ruff_reference(self, rule: str) -> str:
         """Ruff's own explanation of a rule"""
@@ -298,17 +334,19 @@ class IssueScanner:
             self.references[rule] = json.loads(self._run_tool("ruff", "rule", rule, "--output-format", "json"))["explanation"]
         return self.references[rule]
 
-    def _missing_name(self, path: str, message: str) -> str:
+    def _missing_name(self, path: str, message: str) -> Tuple[str, Optional[Dict[str, str]]]:
         """Look in the rest of the project for the import that was forgotten"""
         name = re.search(r"`(\w+)`", message)
         if not name:
-            return ""
+            return "", None
         name = name[1]
         effect = "The program crashes when it reaches this code."
         here = Path(path).parent
         for other, info in self.scanner.python.items():
             if other != path and Path(other).parent == here and name in info["classes"] + info["functions"]:
-                return f"{effect} {name} exists in {other} but is not imported here."
+                module = Path(other).stem
+                return (f"{effect} {name} exists in {other} but is not imported here.",
+                        self._add_import(path, f"from {module} import {name}", module))
         imports = Counter()
         for tree in self.scanner.trees.values():
             for node in ast.walk(tree):
@@ -318,8 +356,9 @@ class IssueScanner:
                             source = f"from {node.module} " if isinstance(node, ast.ImportFrom) else ""
                             imports[f"{source}import {ast.unparse(alias)}"] += 1
         if imports:
-            return f"{effect} The import is missing. Other files here use: {imports.most_common(1)[0][0]}"
-        return ""
+            statement = imports.most_common(1)[0][0]
+            return f"{effect} The import is missing. Other files here use: {statement}", self._add_import(path, statement)
+        return "", None
 
     def _run_bandit(self) -> None:
         """Bandit finds security problems"""

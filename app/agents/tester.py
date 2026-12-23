@@ -1,151 +1,65 @@
-from utils.llm import LocalLLM
-from typing import Dict, List
-import os
-import subprocess
+import ast
 import re
+from pathlib import Path
+from typing import Callable, Dict, List
+
+from agents.coder import CoderAgent
+from tools.repo_scanner import is_test_file
+from utils.llm import LocalLLM
 
 
 class TesterAgent:
-    """Tests code and validates fixes"""
+    """Writes a test that shows a reported bug"""
 
-    def __init__(self, llm: LocalLLM):
+    def __init__(self, llm: LocalLLM, log: Callable[[str], None] = print):
         self.llm = llm
+        self.log = log
 
-    def generate_tests(self, file_path: str, changes: Dict, repo_path: str) -> str:
-        """Generate and run tests for the changes"""
-        print(f"\nGenerating tests for {file_path}...")
+    def write_test(self, issue: Dict, path: str, source: str, focus: List[str], module: str, feedback: str) -> str:
+        """Return the code of a test that fails now and passes once the bug is fixed"""
+        prompt = f"""Write a pytest test that proves this bug exists.
 
-        function_names = self._extract_function_names(changes["fixed_content"])
+Bug report: {issue['title']}
+{issue['body'][:3500]}
 
-        prompt = f"""
-Write pytest tests for the following code changes.
+Code of {path}:
+```python
+{CoderAgent.relevant_code(source, focus, [])}
+```
 
-File: {file_path}
+{"Your last test was not usable:" + chr(10) + feedback[-2000:] + chr(10) if feedback else ""}
+Rules:
+- The test must FAIL with the code above and PASS after the bug is fixed.
+- Check the correct behaviour that the report asks for. Do not check that the bug happens.
+- Import from the module like this: from {module} import ...
+- Call the real code. Do not copy it into the test, and use no internet, files or user input.
+- Write one to three short test functions. Answer only with the Python code."""
+        answer = self.llm.generate(prompt, task="test", temperature=0.2 if not feedback else 0.5, max_tokens=1200)
+        blocks = re.findall(r"```(?:python|py)?[ \t]*\n(.*?)```", answer, re.DOTALL)
+        return (max(blocks, key=len) if blocks else answer).strip() + "\n"
 
-Functions to test: {', '.join(function_names) if function_names else 'main functionality'}
-
-Original code:
-{changes['original_content'][:800]}
-
-Fixed code:
-{changes['fixed_content'][:800]}
-
-Write complete pytest test code with imports and test functions.
-Only output the test code.
-"""
-        response = self.llm.generate(prompt, temperature=0.3)
-        test_code = self._extract_code(response, "# Test generation failed")
-
-        test_path = self._create_test_file(file_path, test_code, repo_path)
-        return test_path
-
-    def _extract_function_names(self, code: str) -> List[str]:
-        """Extract function names from code"""
-        pattern = r"def\s+(\w+)\s*\("
-        matches = re.findall(pattern, code)
-        return matches[:5]
-
-    def _extract_code(self, response: str, original: str) -> str:
-        """Extract code from LLM response"""
-        pattern1 = r"```python\s*\n(.*?)```"
-        matches = re.findall(pattern1, response, re.DOTALL)
-        if matches:
-            return matches[0].strip()
-
-        pattern2 = r"```\s*\n(.*?)```"
-        matches2 = re.findall(pattern2, response, re.DOTALL)
-        if matches2:
-            return matches2[0].strip()
-
-        if "def " in response or "class " in response or "import " in response:
-            return response.strip()
-
-        return original
-
-    def _create_test_file(self, original_path: str, test_code: str, repo_path: str) -> str:
-        """Create a test file"""
-        base_name = os.path.basename(original_path)
-        name_without_ext = os.path.splitext(base_name)[0]
-        test_name = f"test_{name_without_ext}.py"
-
-        tests_dir = os.path.join(repo_path, "tests")
-        if not os.path.exists(tests_dir):
-            os.makedirs(tests_dir, exist_ok=True)
-
-        test_path = os.path.join(tests_dir, test_name)
-
-        with open(test_path, "w", encoding="utf-8") as f:
-            f.write(test_code)
-
-        print(f"Test file created: {test_path}")
-        return test_path
-
-    def run_tests(self, test_path: str) -> Dict:
-        """Run pytest on the test file"""
-        print(f"\nRunning tests: {test_path}")
-
+    @staticmethod
+    def problem_with(code: str, module: str) -> str:
+        """Say why a test cannot be used, or return an empty text"""
         try:
-            result = subprocess.run(
-                ["pytest", test_path, "-v", "--tb=short"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-            )
+            tree = ast.parse(code)
+        except SyntaxError as e:
+            return f"The test is not valid Python: line {e.lineno}: {e.msg}"
+        if not any(isinstance(n, ast.FunctionDef) and n.name.startswith("test") for n in ast.walk(tree)):
+            return "There is no test function"
+        imported = {n.module for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)}
+        imported |= {a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names}
+        if module not in imported:
+            return f"The test does not import the code from {module}"
+        return ""
 
-            return {
-                "success": result.returncode == 0,
-                "stdout": result.stdout,
-                "stderr": result.stderr,
-                "returncode": result.returncode,
-            }
-        except subprocess.TimeoutExpired:
-            return {
-                "success": False,
-                "stdout": "",
-                "stderr": "Tests timed out after 30 seconds",
-                "returncode": -1,
-            }
-        except FileNotFoundError:
-            return {
-                "success": False,
-                "stdout": "",
-                "stderr": "pytest not found. Please install pytest: pip install pytest",
-                "returncode": -1,
-            }
-
-    def validate_fix(self, changes: Dict, test_results: Dict) -> Dict:
-        """Validate if the fix works based on test results"""
-        print(f"\nValidating fix for {changes['file_path']}...")
-
-        if test_results["success"]:
-            return {
-                "valid": True,
-                "message": "All tests passed! The fix is working.",
-                "details": test_results["stdout"],
-            }
-        else:
-            return {
-                "valid": False,
-                "message": "Tests failed. The fix needs more work.",
-                "details": test_results["stderr"],
-            }
-
-    def analyze_failure(self, test_results: Dict, changes: Dict) -> str:
-        """Analyze test failures and suggest fixes"""
-        print(f"\nAnalyzing test failures...")
-
-        prompt = f"""
-The following tests failed after applying code changes.
-
-Test Output:
-{test_results['stderr'][:1500]}
-
-Code Changes Made:
-Original: {changes['original_content'][:500]}
-Fixed: {changes['fixed_content'][:500]}
-
-Analyze why the tests failed and suggest specific fixes.
-Focus on the most critical issues first.
-"""
-        response = self.llm.generate(prompt, temperature=0.4)
-        return response
+    @staticmethod
+    def test_path(files: List[str], number: int) -> str:
+        """Put the test next to the project's own tests, under a name that is not used yet"""
+        folders = [Path(f).parent.as_posix() for f in files if is_test_file(f) and f.endswith(".py")]
+        folder = max(set(folders), key=folders.count) if folders else "tests"
+        base = f"test_issue_{number}" if folder == "." else f"{folder}/test_issue_{number}"
+        path, extra = f"{base}.py", 2
+        while path in files:
+            path, extra = f"{base}_{extra}.py", extra + 1
+        return path

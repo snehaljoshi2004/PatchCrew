@@ -32,21 +32,18 @@ class AnalyzerAgent:
 
     def analyze_issue(self, issue: Dict, repo_path: str) -> Dict:
         """Find the files related to the issue and summarise the problem"""
-        self.log("Analyzing issue")
-        searcher = CodeSearch(repo_path)
+        found = self.find_files(issue, repo_path)
+        self.log("Working out what needs to be fixed")
+        return {**found, "analysis": self._generate_analysis(issue, found["relevant_files"])}
+
+    def find_files(self, issue: Dict, repo_path: str) -> Dict:
+        """Find the files related to the issue, the most likely one first"""
+        self.log("Searching for the files behind the issue")
         text = f"{issue['title']}\n{issue['body']}"
-
         keywords = self._extract_keywords(text)
-        self.log(f"Keywords: {', '.join(keywords) or 'none'}")
-
-        relevant_files = self._rank_files(text, keywords, searcher)
+        relevant_files = self._rank_files(text, keywords, CodeSearch(repo_path))
         self.log(f"Found {len(relevant_files)} related files")
-
-        return {
-            "relevant_files": relevant_files,
-            "keywords": list(keywords),
-            "analysis": self._generate_analysis(issue, relevant_files),
-        }
+        return {"relevant_files": relevant_files, "keywords": list(keywords)}
 
     def _extract_keywords(self, text: str) -> Dict[str, int]:
         """Return the search keywords, each with its weight"""

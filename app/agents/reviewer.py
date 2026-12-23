@@ -67,10 +67,15 @@ def count_small(issues: List[Dict]) -> Counter:
     return small
 
 
+def serious_issues(issues: List[Dict]) -> List[Dict]:
+    """The problems that are shown with a number"""
+    return [i for i in issues if i["severity"] != "low"]
+
+
 def format_issues(issues: List[Dict]) -> str:
     """Turn the problems into text for the terminal"""
     lines = ["", "=" * 60, f"Problems found: {count_by_severity(issues)}", "=" * 60]
-    serious = [i for i in issues if i["severity"] != "low"]
+    serious = serious_issues(issues)
     for number, issue in enumerate(serious[:MAX_SHOWN], 1):
         place = issue["file"] or "whole project"
         if issue["lines"]:

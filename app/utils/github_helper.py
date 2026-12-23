@@ -3,7 +3,7 @@ import re
 import shutil
 import stat
 import tempfile
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from git import GitCommandError, Repo
 from github import Auth, Github, GithubException
@@ -66,6 +66,17 @@ class GitHubHelper:
             }
         except GithubException as e:
             raise self._explain(e, f"Could not open issue #{issue_num}") from e
+
+    def get_open_issues(self, owner: str, repo: str, limit: int = 10) -> List[Dict]:
+        """Fetch the newest open issues, without pull requests"""
+        found = []
+        try:
+            for issue in self.github.get_repo(f"{owner}/{repo}").get_issues(state="open").get_page(0):
+                if not issue.pull_request:
+                    found.append({"number": issue.number, "title": issue.title, "body": issue.body or "", "state": "open"})
+        except GithubException as e:
+            raise self._explain(e, "Could not read the open issues") from e
+        return found[:limit]
 
     def clone_repo(self, clone_url: str) -> str:
         """Download the newest version of a repository into a temporary folder"""
