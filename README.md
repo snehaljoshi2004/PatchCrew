@@ -1,5 +1,7 @@
 # PatchCrew
 
+[![CI](https://github.com/snehaljoshi2004/PatchCrew/actions/workflows/ci.yml/badge.svg)](https://github.com/snehaljoshi2004/PatchCrew/actions/workflows/ci.yml)
+
 Paste the link of a Python project on GitHub. PatchCrew explains how it fits together, points out what is wrong with it, and writes the fix.
 
 **Try it: [patchcrew.onrender.com](https://patchcrew.onrender.com)** (it sleeps when nobody uses it, so the first visit can take a minute)
@@ -100,6 +102,10 @@ For pull requests, the token needs read and write access to Contents and Pull re
 
 Run the tests with `python -m pytest tests`.
 
+## Updates
+
+After every push, GitHub Actions runs the tests, builds the Docker image and checks that the page opens. Only when all of that works does Render put the new version online.
+
 ## Safety
 
 PatchCrew opens projects that nobody has checked, so it treats them as unsafe:
@@ -117,4 +123,4 @@ PatchCrew opens projects that nobody has checked, so it treats them as unsafe:
 
 ## Built with
 
-Python, LangGraph, FastAPI, React, Ollama, Docker, Ruff and Bandit
+Python, LangGraph, FastAPI, React, Ollama, Docker, GitHub Actions, Ruff and Bandit

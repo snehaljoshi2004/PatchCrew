@@ -1,0 +1,57 @@
+# Runs on GitHub after every push to main and for every pull request.
+# Render puts the new version online only when both jobs pass.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# A newer push makes the check of an older one unnecessary
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: app/requirements.txt
+      - name: Install
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ripgrep
+          pip install -r requirements.txt
+      - name: Look for mistakes in the code
+        run: ruff check --isolated --select E9,F .
+      - name: Get the Docker image that the tests use
+        run: docker pull python:3.11-slim
+      - name: Run the tests
+        run: python -m pytest -q tests
+
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build the online version
+        run: docker build -t patchcrew app
+      - name: Start it and open the page
+        run: |
+          docker run -d --name patchcrew -p 8000:8000 --memory 512m patchcrew
+          if ! curl -fsS --retry 20 --retry-delay 1 --retry-all-errors http://localhost:8000/ | grep -q "<title>PatchCrew</title>"; then
+            docker logs patchcrew
+            exit 1
+          fi
