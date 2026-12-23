@@ -1,3 +1,4 @@
+import re
 from collections import Counter
 from typing import Callable, Dict, List
 
@@ -26,6 +27,8 @@ class ReviewerAgent:
     def explain_issues(self, scanner: RepoScanner, issues: List[Dict]) -> None:
         """Add an explanation to serious problems that only have a short tool message"""
         unclear = [i for i in issues if not i["detail"] and i["file"] and i["line"] and i["severity"] != "low"]
+        if self.llm.saves_requests:
+            return self._explain_together(scanner, unclear[:MAX_EXPLAINED])
         for issue in unclear[:MAX_EXPLAINED]:
             self.log(f"Explaining {issue['file']}:{issue['line']}")
             lines = scanner.read(issue["file"]).split("\n")
@@ -49,6 +52,32 @@ The fix must follow the documentation. Talk only about this problem. Answer with
                 issue["detail"] = " ".join(self.llm.generate(prompt, task="read_code", temperature=0.1, max_tokens=150).split())
             except LLMError as e:
                 issue["detail"] = f"(no explanation: {e})"
+
+    def _explain_together(self, scanner: RepoScanner, issues: List[Dict]) -> None:
+        """Explain all problems with one request"""
+        if not issues:
+            return
+        self.log("Explaining the problems")
+        parts = []
+        for number, issue in enumerate(issues, 1):
+            lines = scanner.read(issue["file"]).split("\n")
+            code = "\n".join(lines[max(0, issue["line"] - 4):issue["line"] + 3])
+            parts.append(f"PROBLEM {number}: {issue['title']}\nRule: {issue['reference'][:500]}\nCode in {issue['file']}, line {issue['line']}:\n{code[:600]}")
+        prompt = f"""A scanning tool reported these problems in Python code.
+
+{chr(10).join(parts)}
+
+For each problem, say in at most two short sentences what can go wrong because of it and how to fix it.
+Answer with one line for each problem, written as
+number: sentences"""
+        try:
+            answer = self.llm.generate(prompt, task="read_code", temperature=0.1, max_tokens=90 * len(issues) + 100)
+        except LLMError:
+            return  # the title of the problem has to do
+        for line in answer.splitlines():
+            found = re.match(r"\W*(?:PROBLEM )?(\d+)\W*[:.]\W*(\S.*)", line)
+            if found and 0 < int(found[1]) <= len(issues):
+                issues[int(found[1]) - 1]["detail"] = found[2].strip()
 
 
 # Problems that are only counted, not shown one by one

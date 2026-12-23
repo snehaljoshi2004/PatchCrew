@@ -9,6 +9,8 @@ from typing import Dict, List, Optional, Tuple
 
 from git import Repo
 
+from utils.llm import ONLINE
+
 ENTRY_NAMES = ["main.py", "app.py", "web_ui.py", "run.py", "server.py", "cli.py"]
 # Programs in these folders are extras, not the project itself
 SIDE_FOLDERS = {"examples", "example", "scripts", "docs", "benchmarks", "tools"}
@@ -17,7 +19,7 @@ SYSTEM_ENV_VARS = {"HOME", "PATH", "USER", "USERNAME", "USERPROFILE", "APPDATA",
 # Larger or deeper files are generated or hostile, and could use up all memory
 MAX_FILE_BYTES = 1_000_000
 MAX_DEPTH = 200
-MAX_PYTHON_FILES = 3000
+MAX_PYTHON_FILES = 400 if ONLINE else 3000
 RUN_TOOLS = r"(?:python3?|py|streamlit|uvicorn|gunicorn|flask|docker|docker-compose|jupyter|ollama)"
 
 
@@ -100,6 +102,7 @@ class RepoScanner:
         info = {
             "outline": "", "doc": "", "functions": [], "classes": [], "imports": [], "imported_by": [],
             "error": None, "skipped": False, "edits_path": False, "run_as": None, "app_name": None, "env_vars": [],
+            "conditions": {}, "uses_when": {},
         }
         size = (self.root / path).stat().st_size
         if size > MAX_FILE_BYTES:
@@ -129,6 +132,7 @@ class RepoScanner:
                 info["imports"] += [(0, a.name, None) for a in node.names]
             elif isinstance(node, ast.ImportFrom):
                 info["imports"] += [(node.level, node.module or "", a.name) for a in node.names]
+        info["conditions"] = self._conditions(tree)
         info["outline"] = self._outline(tree)
         self.trees[path] = tree
         info["edits_path"] = any(
@@ -169,6 +173,48 @@ class RepoScanner:
         # Functions say the most, so they come before the other lines when space is short
         parts.sort(key=lambda p: not p.lstrip().startswith(("class ", "def ")))
         return "\n".join(parts)[:limit]
+
+    @staticmethod
+    def _conditions(tree: ast.Module) -> Dict[str, str]:
+        """Imports that depend on a choice, such as `if choice == "1"`, with that choice in words"""
+        menu: Dict[str, str] = {}  # a printed line such as "1. Start the camera" explains choice 1
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and ast.unparse(node.func) in ("print", "input"):
+                for text in (a.value for a in node.args if isinstance(a, ast.Constant) and isinstance(a.value, str)):
+                    for line in text.splitlines():
+                        if option := re.match(r"\s*[\[(]?(\w{1,3})[\])}.:-]+\s*(\S.{0,60})$", line):
+                            menu.setdefault(option[1], option[2].strip())
+
+        found: Dict[str, str] = {}
+
+        def visit(node: ast.AST, label: str) -> None:
+            if isinstance(node, ast.If):
+                for child in node.body:
+                    visit(child, choice(node.test) or label)
+                for child in node.orelse:
+                    visit(child, label)
+            elif isinstance(node, ast.Import) and label:
+                for alias in node.names:
+                    found.setdefault(alias.name, label)
+            elif isinstance(node, ast.ImportFrom) and label:
+                found.setdefault(node.module or "", label)
+            else:
+                for child in ast.iter_child_nodes(node):
+                    visit(child, label)
+
+        def choice(test: ast.expr) -> str:
+            if not (isinstance(test, ast.Compare) and len(test.ops) == 1 and isinstance(test.ops[0], ast.Eq)):
+                return ""
+            name, value = test.left, test.comparators[0]
+            if isinstance(name, ast.Constant):
+                name, value = value, name
+            if not isinstance(value, ast.Constant) or not isinstance(value.value, (str, int)) or "__name__" in ast.unparse(name):
+                return ""
+            wanted = str(value.value)
+            return f"Choose {wanted}: {menu[wanted]}" if wanted in menu else f"When {ast.unparse(name)[:40]} is {wanted[:40]}"
+
+        visit(tree, "")
+        return found
 
     def _find_env_vars(self) -> None:
         """Find the settings each file reads, also through helpers such as settings.text("X")"""
@@ -268,6 +314,8 @@ class RepoScanner:
                 # The import only works when Python starts from this parent folder
                 if not level and base in folder.parents and not info["edits_path"]:
                     info["run_from"] = base.as_posix()
+                if module in info["conditions"]:
+                    info["uses_when"].setdefault(target, info["conditions"][module])
                 if target not in info["uses"]:
                     info["uses"].append(target)
                     self.python[target]["imported_by"].append(path)

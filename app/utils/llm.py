@@ -1,5 +1,7 @@
 import os
 import re
+import time
+from collections import OrderedDict
 from typing import Dict, List
 
 import requests
@@ -16,6 +18,11 @@ MODELS = {
 }
 # Work that may go to the stronger hosted model when the local one keeps failing
 HARD_TASKS = ("fix", "test")
+
+# On a server there is no Ollama. Then the hosted model does all the work, or nobody when it is not set up.
+ONLINE = os.getenv("PATCHCREW_ONLINE") == "1"
+LONGEST_WAIT = 30  # seconds, when the hosted model asks to slow down
+_answers: "OrderedDict[tuple, str]" = OrderedDict()  # explanations of the hosted model, because free requests are scarce
 
 
 class LLMError(Exception):
@@ -37,12 +44,21 @@ class ModelRouter:
     def has_stronger(self) -> bool:
         return bool(self.hosted_url and self.hosted_key and self.hosted_model)
 
+    @property
+    def saves_requests(self) -> bool:
+        """Hosted models limit the number of requests, so several questions go into one"""
+        return ONLINE
+
     def model_for(self, task: str, last_try: bool = False) -> str:
         """Start with the local model and move up only when it has failed"""
+        if ONLINE:
+            return self.hosted_model
         return self.hosted_model if last_try and task in HARD_TASKS and self.has_stronger else self.models[task]
 
     def check(self) -> None:
         """Make sure Ollama is running and every model is installed"""
+        if ONLINE:
+            return  # explanations are left out when the hosted model does not answer
         installed = {m["name"] for m in self._call("get", f"{self.base_url}/api/tags", "Ollama", timeout=5).get("models", [])}
         missing: List[str] = sorted(set(self.models.values()) - installed)
         if missing:
@@ -52,6 +68,11 @@ class ModelRouter:
         """Generate text with the model chosen for this task. Raises LLMError if it fails."""
         prompt = hide_secrets(prompt)
         model = self.model_for(task, last_try)
+        if ONLINE and not self.has_stronger:
+            raise LLMError("No AI is set up for this page")
+        known = (model, prompt) if ONLINE and task not in HARD_TASKS else None
+        if known in _answers:
+            return _answers[known]
         if model == self.hosted_model:
             text, cut_off = self._ask_hosted(prompt, model, temperature, max_tokens)
         else:
@@ -62,6 +83,10 @@ class ModelRouter:
         text = re.sub(r"^\s*<think>.*?</think>\s*", "", text, flags=re.DOTALL)  # some models think out loud first
         if not text.strip():
             raise LLMError("The model returned an empty answer")
+        if known:
+            _answers[known] = text
+            if len(_answers) > 500:
+                _answers.popitem(last=False)
         return text
 
     def load(self, task: str) -> None:
@@ -81,7 +106,9 @@ class ModelRouter:
         result = self._call("post", f"{self.hosted_url}/chat/completions", "The hosted model", timeout=120,
                             headers={"Authorization": f"Bearer {self.hosted_key}"}, json={
             "model": model, "messages": [{"role": "user", "content": prompt}],
-            "temperature": temperature, "max_tokens": max_tokens,
+            "temperature": temperature,
+            # Reasoning models think first, and that counts as a part of the answer
+            **({"max_tokens": max_tokens + 800, "reasoning_effort": "low"} if "gpt-oss" in model else {"max_tokens": max_tokens}),
         })
         try:
             choice = result["choices"][0]
@@ -93,6 +120,12 @@ class ModelRouter:
     def _call(method: str, url: str, who: str, **options) -> Dict:
         try:
             response = requests.request(method, url, **options)
+            for _ in range(2):
+                wait = response.headers.get("retry-after", "")
+                if response.status_code != 429 or not re.fullmatch(r"\d+(\.\d+)?", wait) or float(wait) > LONGEST_WAIT:
+                    break
+                time.sleep(float(wait) + 0.5)
+                response = requests.request(method, url, **options)
         except requests.exceptions.Timeout as e:
             raise LLMError(f"{who} took too long to answer") from e
         except requests.exceptions.RequestException as e:
@@ -103,6 +136,8 @@ class ModelRouter:
             result = {"error": response.text[:300]}
         if not isinstance(result, dict):
             raise LLMError(f"{who} gave an answer that PatchCrew does not understand")
+        if response.status_code == 429:
+            raise LLMError(f"{who} has no requests left for now. Try again later.")
         if not response.ok:
             # The service says what went wrong, for example that there is not enough memory
             reason = result.get("error") or "no reason given"

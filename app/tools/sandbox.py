@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Dict, List, Optional
 
 from tools.repo_scanner import RepoScanner
+from utils.llm import ONLINE
 
 IMAGE = "python:3.11-slim"
 INSTALL_MINUTES = 15
@@ -43,6 +44,8 @@ class Sandbox:
 
     @staticmethod
     def check() -> None:
+        if ONLINE:  # a server must never run code from strangers
+            raise SandboxError("The online version does not run any code. Use PatchCrew on your own computer for that.")
         try:
             result = subprocess.run(["docker", "info"], capture_output=True, encoding="utf-8", errors="replace", timeout=30)
         except FileNotFoundError as e:

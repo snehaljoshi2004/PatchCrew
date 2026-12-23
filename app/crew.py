@@ -18,7 +18,7 @@ from tools.issue_scanner import IssueScanner, ScanError
 from tools.repo_scanner import RepoScanner
 from tools.sandbox import Sandbox, SandboxError, packages_of
 from utils.github_helper import GitHubError, GitHubHelper
-from utils.llm import LLMError, ModelRouter
+from utils.llm import ONLINE, LLMError, ModelRouter
 from utils.safe_text import for_display
 
 load_dotenv()
@@ -62,9 +62,9 @@ class PatchCrew:
         self.llm.check()
         if self.token:
             self.github.check_token()
-        else:
+        elif not ONLINE:
             self.log("No GITHUB_TOKEN in .env: only public repositories, with a low hourly limit")
-        if self.llm.has_stronger:
+        if self.llm.has_stronger and not ONLINE:
             self.log(f"If the local model keeps failing, code is sent to {self.llm.hosted_model} at {self.llm.hosted_url}")
 
     def open(self, url: str) -> Dict:
@@ -85,7 +85,7 @@ class PatchCrew:
         if issue:
             issues = IssueScanner(scanner).find(facts)
             analysis = AnalyzerAgent(self.llm, self.log).analyze_issue(issue, self.repo_path)
-            result = {"kind": "issue", "name": info["name"], "issue": issue, **analysis}
+            result = {"kind": "issue", "name": info["name"], "issue": issue, "facts": facts, "issues": issues, "reported": [], **analysis}
         else:
             reviewer = ReviewerAgent(self.llm, self.log)
             issues = reviewer.find_issues(scanner, facts)
@@ -198,7 +198,7 @@ class PatchCrew:
     # ---------- Using a fix ----------
 
     def can_open_pull_request(self) -> bool:
-        return bool(self.token and self.info.get("can_push"))
+        return bool(not ONLINE and self.token and self.info.get("can_push"))
 
     def open_pull_request(self, result: Dict) -> str:
         """Send an approved fix to GitHub as a pull request and return its address"""
@@ -220,12 +220,12 @@ class PatchCrew:
         self.log("Opening the pull request")
         title = safe(f"Fix: {solved[0]['title']}")[:100] + (f" and {len(solved) - 1} more" if len(solved) > 1 else "")
         return self.github.open_pull_request(self.info["name"], self.repo_path, f"patchcrew/{self._short_name(solved)}", title,
-                                             "\n".join(lines), self._fixed_files(result))
+                                             "\n".join(lines), self.fixed_files(result))
 
     def save_fix(self, result: Dict) -> str:
         """Save the complete fixed files in the user's home folder and return that folder"""
         folder = (SAVED_FIXES / self.info["name"].split("/")[1] / self._short_name(result["solved"])).resolve()
-        for path, content in self._fixed_files(result).items():
+        for path, content in self.fixed_files(result).items():
             target = (folder / path).resolve()
             if not target.is_relative_to(folder):
                 raise ValueError(f"{path} is outside the folder for fixes")
@@ -239,7 +239,7 @@ class PatchCrew:
         folder = self._short_name(result["solved"])
         return [path for path in result["files"] if path in self.saved and Path(self.saved[path]).name != folder]
 
-    def _fixed_files(self, result: Dict) -> Dict[str, bytes]:
+    def fixed_files(self, result: Dict) -> Dict[str, bytes]:
         return {path: self.fixer.scanner.encode_exact(path, text) for path, text in result["files"].items()}
 
     @staticmethod

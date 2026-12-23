@@ -10,7 +10,9 @@ from git import GitCommandError, Repo
 from github import Auth, Github, GithubException, InputGitTreeElement
 from requests.exceptions import RequestException
 
-MAX_REPO_MB = 500
+from utils.llm import ONLINE
+
+MAX_REPO_MB = 60 if ONLINE else 500
 API_ERRORS = (GithubException, RequestException)
 
 
@@ -55,6 +57,8 @@ class GitHubHelper:
                     "private": data.private,
                     "can_push": bool(data.permissions and data.permissions.push and not data.archived)}
             size_mb = data.size / 1024
+            if ONLINE and data.private:  # the server's token must not show its owner's private code to visitors
+                raise GitHubError(f"Could not open {owner}/{repo}: It does not exist, or it is private")
         except API_ERRORS as e:
             raise self._explain(e, f"Could not open {owner}/{repo}") from e
         if size_mb > MAX_REPO_MB:
@@ -119,7 +123,8 @@ class GitHubHelper:
     def clone_repo(self, clone_url: str, private: bool = False) -> str:
         """Download the newest version of a repository into a temporary folder"""
         target_dir = tempfile.mkdtemp(prefix="patchcrew_")
-        env = {"GIT_TERMINAL_PROMPT": "0"}  # fail instead of waiting for a password
+        # Fail instead of waiting for a password or for a download that got stuck
+        env = {"GIT_TERMINAL_PROMPT": "0", "GIT_HTTP_LOW_SPEED_LIMIT": "1000", "GIT_HTTP_LOW_SPEED_TIME": "60"}
         if private and self.token:
             # Given to this one command only, so the token is never saved in the clone
             login = base64.b64encode(f"x-access-token:{self.token}".encode()).decode()

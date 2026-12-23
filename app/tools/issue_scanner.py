@@ -77,11 +77,12 @@ class IssueScanner:
 
     def _add(self, severity: str, title: str, file: Optional[str] = None, line: Optional[int] = None,
              detail: str = "", rule: str = "", reference: str = "", stops_file: bool = False,
-             new_files: Optional[Dict[str, str]] = None) -> None:
+             new_files: Optional[Dict[str, str]] = None, wanted: Optional[Dict] = None) -> None:
         self.issues.append({
             "severity": severity, "title": title, "file": file, "line": line,
             "detail": detail, "rule": rule, "reference": reference, "stops_file": stops_file,
             "new_files": new_files,  # the exact fix, when the check already knows it
+            "wanted": wanted,  # for a broken import: the module, and the file that was probably meant
         })
 
     # ---------- Imports ----------
@@ -154,21 +155,24 @@ class IssueScanner:
     def _broken_import(self, path: str, line: int, module: str, bases: List[Path], parts: List[str], at_start: bool) -> None:
         if self._is_generated(bases, parts):
             return
-        known = {f[:-3].replace("/", ".").removesuffix(".__init__") for f in self.scanner.python if f != path}
+        known = {f[:-3].replace("/", ".").removesuffix(".__init__"): f for f in self.scanner.python if f != path}
         full = [".".join([*b.parts, *parts]) for b in bases]
-        found = []
+        found = {}
         for base, name in zip(bases, full):
             prefix = "".join(f"{p}." for p in base.parts)
-            found += [m.removeprefix(prefix) for m in difflib.get_close_matches(name, known, n=1, cutoff=0.85) if m.startswith(prefix)]
-        hint, new_files = "", None
+            for match in difflib.get_close_matches(name, known, n=1, cutoff=0.85):
+                if match.startswith(prefix):
+                    found.setdefault(match.removeprefix(prefix), known[match])
+        hint, new_files, meant = "", None, None
         if found:
             # The same module can be written in several ways; keep the one the author uses
             right = max(found, key=lambda m: difflib.SequenceMatcher(None, module, m).ratio())
-            hint = f"Did you mean {right}?"
+            hint, meant = f"Did you mean {right}?", found[right]
             new_files = self._change_line(path, line, module, right)
         effect = "The file crashes as soon as it is used." if at_start else "The function crashes when it is called."
         self._add("high", f"Imports {module}, which does not exist", path, line,
-                  f"{effect} {hint}".strip(), "broken-import", stops_file=at_start, new_files=new_files)
+                  f"{effect} {hint}".strip(), "broken-import", stops_file=at_start, new_files=new_files,
+                  wanted={"module": module, "file": meant})
 
     def _change_line(self, path: str, line: int, old: str, new: str) -> Optional[Dict[str, str]]:
         try:

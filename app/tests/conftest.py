@@ -11,6 +11,7 @@ class FakeModel:
     """Gives prepared answers and remembers what it was asked"""
 
     has_stronger = False
+    saves_requests = False
 
     def __init__(self, *answers):
         self.answers = list(answers)
