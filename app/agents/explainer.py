@@ -1,7 +1,7 @@
 import re
 from typing import Dict, List
 
-from tools.repo_scanner import RepoScanner, is_test_file
+from tools.repo_scanner import is_test_file
 from utils.llm import LLMError, LocalLLM
 
 # Larger projects have too many files to describe one by one
@@ -14,16 +14,16 @@ class ExplainerAgent:
     def __init__(self, llm: LocalLLM):
         self.llm = llm
 
-    def explain(self, repo_path: str, description: str = "") -> Dict:
-        print("\n  Reading the repository...")
-        facts = RepoScanner(repo_path).scan()
-        print(f"   {len(facts['files'])} files, {len(facts['python'])} of them Python")
-
-        facts["file_notes"] = self._describe_files(facts)
+    def explain(self, facts: Dict, issues: List[Dict], description: str = "") -> Dict:
+        print("\nExplaining the project...")
+        # The LLM would describe what a file is meant to do, even when it cannot run
+        broken = {i["file"]: f"Does not work: line {i['line']} {i['title'][0].lower()}{i['title'][1:]}."
+                  for i in reversed(issues) if i["stops_file"]}
+        facts["file_notes"] = self._describe_files(facts, broken)
         facts["overview"] = self._overview(facts, description)
         return facts
 
-    def _describe_files(self, facts: Dict) -> Dict[str, str]:
+    def _describe_files(self, facts: Dict, broken: Dict[str, str]) -> Dict[str, str]:
         """One line about each important file"""
         python = facts["python"]
         starts = [e["file"] for e in facts["entry_points"]]
@@ -44,8 +44,10 @@ class ExplainerAgent:
                 return
             visiting.add(path)
             info = python[path]
-            if info["error"]:
-                notes[path] = f"⚠️ Python cannot read this file: {info['error']}"
+            if path in broken:
+                notes[path] = broken[path]
+            elif info["error"]:
+                notes[path] = f"Python cannot read this file: {info['error']}"
             elif info["doc"]:
                 notes[path] = self._first_sentence(info["doc"])  # the author already explained it
             else:
@@ -160,6 +162,4 @@ def format_report(name: str, facts: Dict) -> str:
     if facts["readme_commands"]:
         lines.append("\nCommands from the README:")
         lines += [f"   {c}" for c in facts["readme_commands"][:10]]
-    for missing in facts["readme_missing_files"]:
-        lines.append(f" The README says to run {missing}, but that file does not exist")
     return "\n".join(lines)

@@ -36,6 +36,7 @@ class RepoScanner:
             f for f in tracked
             if f and (self.root / f).is_file() and not (self.root / f).is_symlink()
         )
+        self.trees: Dict[str, ast.Module] = {}
         self.python = {f: self._parse(f) for f in self.files if f.endswith(".py")}
         self._link_imports()
         self._find_env_vars()
@@ -88,7 +89,7 @@ class RepoScanner:
             elif isinstance(node, ast.ImportFrom):
                 info["imports"] += [(node.level, node.module or "", a.name) for a in node.names]
         info["outline"] = self._outline(tree)
-        info["tree"] = tree
+        self.trees[path] = tree
         info["edits_path"] = any(
             isinstance(n, ast.Call) and ast.unparse(n.func) in ("sys.path.insert", "sys.path.append")
             for n in ast.walk(tree)
@@ -123,12 +124,11 @@ class RepoScanner:
     def _find_env_vars(self) -> None:
         """Find the settings each file reads, also through helpers such as settings.text("X")"""
         readers: Dict[str, set] = {path: set() for path in self.python}  # helper functions per file
-        trees = {path: info.pop("tree") for path, info in self.python.items() if "tree" in info}
 
         found = True
         while found:  # a helper can call another helper
             found = False
-            for path, tree in trees.items():
+            for path, tree in self.trees.items():
                 for node in ast.walk(tree):
                     if not isinstance(node, ast.FunctionDef) or node.name in readers[path] or not node.args.args:
                         continue
@@ -138,7 +138,7 @@ class RepoScanner:
                         readers[path].add(node.name)
                         found = True
 
-        for path, tree in trees.items():
+        for path, tree in self.trees.items():
             keys = self._env_keys(tree, self._known_readers(path, readers))
             names = {k.value for k in keys if isinstance(k, ast.Constant) and isinstance(k.value, str)}
             self.python[path]["env_vars"] = sorted(names - SYSTEM_ENV_VARS)
@@ -233,7 +233,7 @@ class RepoScanner:
             if not option:
                 continue
             for base in bases:
-                target = self._normal(base.joinpath(*option))
+                target = self.normal(base.joinpath(*option))
                 for candidate in (f"{target}.py", f"{target}/__init__.py"):
                     # A file such as web/app.py can share its name with the package it imports
                     if candidate in self.python and candidate != path:
@@ -241,7 +241,7 @@ class RepoScanner:
         return None, None
 
     @staticmethod
-    def _normal(path: Path) -> str:
+    def normal(path: Path) -> str:
         """Resolve '..' without touching the disk"""
         parts = []
         for part in path.parts:

@@ -4,3 +4,5 @@ requests>=2.31.0
 python-dotenv>=1.0.0
 PyGithub>=2.1.0
 gitpython>=3.1.0
+ruff>=0.6.0
+bandit>=1.7.9
