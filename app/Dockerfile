@@ -1,6 +1,7 @@
 # The online version of PatchCrew. Build it inside the app folder:
 #   docker build -t patchcrew .
 #   docker run --rm -p 8000:8000 patchcrew
+#  CI/CD test
 
 FROM node:22-slim AS page
 WORKDIR /web
