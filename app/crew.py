@@ -1,5 +1,6 @@
 import os
 import re
+from pathlib import Path
 from typing import Callable, Dict, Optional
 
 from dotenv import load_dotenv
@@ -16,6 +17,9 @@ from utils.github_helper import GitHubError, GitHubHelper
 from utils.llm import LLMError, LocalLLM
 
 load_dotenv()
+
+# Outside every project, so a saved fix never changes the user's own code
+SAVED_FIXES = Path.home() / "PatchCrew_fixes"
 
 # Everything that can go wrong with a clear message for the user
 CREW_ERRORS = (ValueError, GitHubError, SearchError, ScanError, SandboxError, LLMError)
@@ -103,8 +107,7 @@ class PatchCrew:
             return text.replace("@", "@\u200b")  # do not notify people whose names are in the text
 
         number = problem.get("number")
-        words = re.sub(r"[^a-z0-9]+", "-", problem["title"].lower()).strip("-")[:50].strip("-")
-        branch = f"patchcrew/issue-{number}" if number else f"patchcrew/{words}"
+        branch = f"patchcrew/{self._short_name(problem)}"
         lines = [f"Fixes #{number}" if number else f"Fixes this problem: {safe(problem['title'])}"]
         if problem.get("detail"):
             lines += ["", safe(problem["detail"])]
@@ -113,11 +116,27 @@ class PatchCrew:
             lines += ["", "**Not checked**", *(f"- {p}" for p in result["unproven"])]
         lines += ["", "Opened by PatchCrew. Please read the change before you merge it."]
 
-        scanner = self.fixer.scanner
-        files = {path: scanner.encode_exact(path, text) for path, text in result["files"].items()}
         self.log("Opening the pull request")
         title = safe(f"Fix: {problem['title']}")[:120]
-        return self.github.open_pull_request(self.info["name"], self.repo_path, branch, title, "\n".join(lines), files)
+        return self.github.open_pull_request(self.info["name"], self.repo_path, branch, title, "\n".join(lines),
+                                             self._fixed_files(result))
+
+    def save_fix(self, problem: Dict, result: Dict) -> str:
+        """Save the complete fixed files in the user's home folder and return that folder"""
+        folder = SAVED_FIXES / self.info["name"].split("/")[1] / self._short_name(problem)
+        for path, content in self._fixed_files(result).items():
+            (folder / path).parent.mkdir(parents=True, exist_ok=True)
+            (folder / path).write_bytes(content)
+        return str(folder)
+
+    def _fixed_files(self, result: Dict) -> Dict[str, bytes]:
+        return {path: self.fixer.scanner.encode_exact(path, text) for path, text in result["files"].items()}
+
+    @staticmethod
+    def _short_name(problem: Dict) -> str:
+        if "number" in problem:
+            return f"issue-{problem['number']}"
+        return re.sub(r"[^a-z0-9]+", "-", problem["title"].lower()).strip("-")[:50].strip("-")
 
     def close(self) -> None:
         """Delete the downloaded repository and its packages"""

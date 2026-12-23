@@ -37,16 +37,24 @@ def show_fix(result: dict) -> None:
             print(f"   - {line}")
 
 
-def offer_pull_request(crew: PatchCrew, problem: dict, result: dict) -> None:
+def use_fix(crew: PatchCrew, problem: dict, result: dict) -> None:
+    """Let the user decide what happens with a fix. Nothing happens without an answer."""
     if not result["fixed"]:
         return
-    if not crew.can_open_pull_request():
-        print("\nNothing was changed on GitHub. Pull requests only work for repositories that you can change.")
-        return
-    if input("\nOpen a pull request with this change? (y/n): ").strip().lower() == "y":
+    print("\nWhat do you want to do with this fix?")
+    print("   1. Save the fixed files, so you can copy them into your project")
+    if crew.can_open_pull_request():
+        print("   2. Open a pull request, which you can check and merge on GitHub")
+    print("   Enter. Nothing")
+    answer = input("Your choice: ").strip()
+    if answer == "1":
+        print(f"Saved in {crew.save_fix(problem, result)}")
+        for path in result["files"]:
+            print(f"   {path}")
+    elif answer == "2" and crew.can_open_pull_request():
         print(f"Pull request: {crew.open_pull_request(problem, result)}")
     else:
-        print("Nothing was changed on GitHub.")
+        print("Nothing was saved or changed.")
 
 
 def choose(result: dict) -> list:
@@ -74,7 +82,7 @@ def fix_problems(crew: PatchCrew, result: dict) -> None:
         try:
             fix = crew.fix(problems[answer])
             show_fix(fix)
-            offer_pull_request(crew, problems[answer], fix)
+            use_fix(crew, problems[answer], fix)
         except CREW_ERRORS as e:
             print(f"Error: {e}")
 
