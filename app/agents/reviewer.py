@@ -1,5 +1,5 @@
 from collections import Counter
-from typing import Dict, List
+from typing import Callable, Dict, List
 
 from tools.issue_scanner import IssueScanner, count_by_severity
 from tools.repo_scanner import RepoScanner
@@ -13,20 +13,21 @@ MAX_SHOWN = 25
 class ReviewerAgent:
     """Finds the problems of a repository and explains them"""
 
-    def __init__(self, llm: LocalLLM):
+    def __init__(self, llm: LocalLLM, log: Callable[[str], None] = print):
         self.llm = llm
+        self.log = log
 
     def find_issues(self, scanner: RepoScanner, facts: Dict) -> List[Dict]:
-        print("\nLooking for problems...")
+        self.log("Looking for problems")
         issues = IssueScanner(scanner).find(facts)
-        print(f"   Found: {count_by_severity(issues)}")
+        self.log(f"Found: {count_by_severity(issues)}")
         return issues
 
     def explain_issues(self, scanner: RepoScanner, issues: List[Dict]) -> None:
         """Add an explanation to serious problems that only have a short tool message"""
         unclear = [i for i in issues if not i["detail"] and i["file"] and i["line"] and i["severity"] != "low"]
         for issue in unclear[:MAX_EXPLAINED]:
-            print(f"   Explaining {issue['file']}:{issue['line']}...")
+            self.log(f"Explaining {issue['file']}:{issue['line']}")
             lines = scanner.read(issue["file"]).splitlines()
             start = max(0, issue["line"] - 6)
             code = "\n".join(f"{n}: {text}" for n, text in enumerate(lines[start:issue["line"] + 5], start + 1))
@@ -50,6 +51,22 @@ The fix must follow the documentation. Talk only about this problem. Answer with
                 issue["detail"] = f"(no explanation: {e})"
 
 
+# Problems that are only counted, not shown one by one
+SMALL_PROBLEMS = {
+    "F401": "unused imports", "F403": "imports with *", "F541": "f-strings without a value",
+    "F841": "unused variables", "B023": "loop variables used inside functions",
+    "B108": "fixed temporary folders", "B310": "URLs opened without a check", "readme": "missing README",
+}
+
+
+def count_small(issues: List[Dict]) -> Counter:
+    small = Counter()
+    for issue in issues:
+        if issue["severity"] == "low":
+            small[issue["rule"]] += len(issue["lines"]) or 1
+    return small
+
+
 def format_issues(issues: List[Dict]) -> str:
     """Turn the problems into text for the terminal"""
     lines = ["", "=" * 60, f"Problems found: {count_by_severity(issues)}", "=" * 60]
@@ -65,16 +82,10 @@ def format_issues(issues: List[Dict]) -> str:
     if len(serious) > MAX_SHOWN:
         lines.append(f"... and {len(serious) - MAX_SHOWN} more")
 
-    small = Counter()
-    for issue in issues:
-        if issue["severity"] == "low":
-            small[issue["rule"]] += len(issue["lines"]) or 1
-    names = {"F401": "unused imports", "F403": "imports with *", "F541": "f-strings without a value",
-             "F841": "unused variables", "B023": "loop variables used inside functions",
-             "B108": "fixed temporary folders", "B310": "URLs opened without a check", "readme": "missing README"}
+    small = count_small(issues)
     if small:
         lines.append("\nSmall things: " + ", ".join(
-            f"{count} {names[rule]}" for rule, count in small.most_common()))
+            f"{count} {SMALL_PROBLEMS[rule]}" for rule, count in small.most_common()))
     if not issues:
         lines.append("Nothing found by these checks. That does not prove the code has no bugs.")
     return "\n".join(lines)

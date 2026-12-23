@@ -1,9 +1,8 @@
 import re
-from typing import Dict, List
+from typing import Callable, Dict, List
 
 from tools.code_search import CodeSearch
 from tools.repo_scanner import is_test_file
-from utils.github_helper import GitHubHelper
 from utils.llm import LocalLLM
 
 # Names from code say much more about where a bug is than ordinary words do
@@ -27,21 +26,21 @@ STOP_WORDS = {
 class AnalyzerAgent:
     """Analyzes GitHub issues and finds relevant code files"""
 
-    def __init__(self, llm: LocalLLM, github: GitHubHelper):
+    def __init__(self, llm: LocalLLM, log: Callable[[str], None] = print):
         self.llm = llm
-        self.github = github
+        self.log = log
 
     def analyze_issue(self, issue: Dict, repo_path: str) -> Dict:
         """Find the files related to the issue and summarise the problem"""
-        print("\nAnalyzing issue...")
+        self.log("Analyzing issue")
         searcher = CodeSearch(repo_path)
         text = f"{issue['title']}\n{issue['body']}"
 
         keywords = self._extract_keywords(text)
-        print(f"   Keywords: {', '.join(keywords) or 'none'}")
+        self.log(f"Keywords: {', '.join(keywords) or 'none'}")
 
         relevant_files = self._rank_files(text, keywords, searcher)
-        print(f"   Found {len(relevant_files)} related files")
+        self.log(f"Found {len(relevant_files)} related files")
 
         return {
             "relevant_files": relevant_files,

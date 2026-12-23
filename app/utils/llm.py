@@ -4,7 +4,7 @@ import requests
 
 # Which model does which kind of work. Agents ask for a task, never for a model.
 MODELS = {
-    "explain": "llama3.2:3b",         # summarizing text: speed matters
+    "explain": "qwen2.5-coder:7b",    # summaries: llama3.2:3b was faster but stated wrong facts
     "read_code": "qwen2.5-coder:7b",  # saying what a file does: must understand code
     "fix": "qwen2.5-coder:7b",        # changing code
     "test": "qwen2.5-coder:7b",       # writing tests
@@ -22,20 +22,28 @@ class LocalLLM:
         self.models = models
         self.base_url = base_url
 
-    def test_connection(self) -> bool:
-        """Check that Ollama is running and every model is installed"""
-        try:
-            response = requests.get(f"{self.base_url}/api/tags", timeout=5)
-            response.raise_for_status()
-            installed = {m["name"] for m in response.json().get("models", [])}
-        except requests.exceptions.RequestException as e:
-            print(f"   Cannot reach Ollama at {self.base_url}: {e}")
-            return False
-
+    def check(self) -> None:
+        """Make sure Ollama is running and every model is installed"""
+        installed = {m["name"] for m in self._call("get", "tags", timeout=5).get("models", [])}
         missing = sorted(set(self.models.values()) - installed)
-        for model in missing:
-            print(f"   Model not installed. Run: ollama pull {model}")
-        return not missing
+        if missing:
+            raise LLMError("Model not installed. Run: " + " and ".join(f"ollama pull {m}" for m in missing))
+
+    def _call(self, method: str, path: str, **options) -> Dict:
+        try:
+            response = requests.request(method, f"{self.base_url}/api/{path}", **options)
+        except requests.exceptions.ConnectionError as e:
+            raise LLMError(f"Cannot reach Ollama at {self.base_url}. Is it running?") from e
+        except requests.exceptions.Timeout as e:
+            raise LLMError("Ollama took too long to answer") from e
+        try:
+            result = response.json()
+        except ValueError:
+            result = {"error": response.text[:300]}
+        if not response.ok:
+            # Ollama says what went wrong, for example that there is not enough memory
+            raise LLMError(f"Ollama error {response.status_code}: {result.get('error') or 'no reason given'}")
+        return result
 
     def generate(self, prompt: str, task: str, temperature: float = 0.7, max_tokens: int = 4000) -> str:
         """Generate text with the model chosen for this task. Raises LLMError if it fails."""
@@ -50,12 +58,7 @@ class LocalLLM:
             },
         }
 
-        try:
-            response = requests.post(f"{self.base_url}/api/generate", json=payload, timeout=300)
-            response.raise_for_status()
-            result = response.json()
-        except requests.exceptions.RequestException as e:
-            raise LLMError(f"Ollama request failed: {e}") from e
+        result = self._call("post", "generate", json=payload, timeout=300)
 
         # A cut-off answer would leave half a file, so never return it
         if result.get("done_reason") == "length":

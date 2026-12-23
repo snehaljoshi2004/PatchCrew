@@ -1,5 +1,5 @@
 import re
-from typing import Dict, List
+from typing import Callable, Dict, List
 
 from tools.repo_scanner import is_test_file
 from utils.llm import LLMError, LocalLLM
@@ -11,11 +11,12 @@ MAX_FILES = 25
 class ExplainerAgent:
     """Explains what a repository is, what its files do and how to run it"""
 
-    def __init__(self, llm: LocalLLM):
+    def __init__(self, llm: LocalLLM, log: Callable[[str], None] = print):
         self.llm = llm
+        self.log = log
 
     def explain(self, facts: Dict, issues: List[Dict], description: str = "") -> Dict:
-        print("\nExplaining the project...")
+        self.log("Explaining the project")
         # The LLM would describe what a file is meant to do, even when it cannot run
         broken = {i["file"]: f"Does not work: line {i['line']} {i['title'][0].lower()}{i['title'][1:]}."
                   for i in reversed(issues) if i["stops_file"]}
@@ -54,7 +55,7 @@ class ExplainerAgent:
                 # A file is easier to understand when we know what the files it uses do
                 for used in info["uses"]:
                     describe(used)
-                print(f"   Explaining {path}...")
+                self.log(f"Explaining {path}")
                 notes[path] = self._describe_file(path, info, {u: notes[u] for u in info["uses"] if u in notes})
 
         for path in files:
@@ -100,7 +101,7 @@ Main files:
 
 Write 3 to 5 plain sentences: what the project does and how its main parts work together.
 Every statement must come from the text above. Do not say who the project is for unless the README says it. Do not explain how to install or run it. Do not use headings or lists."""
-        print("   Writing the overview...")
+        self.log("Writing the overview")
         try:
             return self.llm.generate(prompt, task="explain", temperature=0.2, max_tokens=400).strip()
         except LLMError as e:
@@ -108,9 +109,10 @@ Every statement must come from the text above. Do not say who the project is for
 
     @staticmethod
     def _first_sentence(text: str) -> str:
-        paragraph = " ".join(text.strip().split("\n\n")[0].split()).strip("\"' ")
+        paragraph = re.split(r"\n\s*(?:\n|[-*•]\s)", text.strip())[0]  # stop before a list
+        paragraph = " ".join(paragraph.split()).strip("\"' ")
         sentence = re.split(r"(?<=[.!?])\s+(?=[A-Z])", paragraph)[0]
-        return sentence if len(sentence) <= 200 else sentence[:197] + "..."
+        return sentence if len(sentence) <= 300 else sentence[:297] + "..."
 
 
 def format_report(name: str, facts: Dict) -> str:
