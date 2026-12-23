@@ -1,0 +1,149 @@
+import re
+from typing import Dict, List
+
+from tools.repo_scanner import RepoScanner, is_test_file
+from utils.llm import LLMError, LocalLLM
+
+# Larger projects have too many files to describe one by one
+MAX_FILES = 25
+
+
+class ExplainerAgent:
+    """Explains what a repository is, what its files do and how to run it"""
+
+    def __init__(self, llm: LocalLLM):
+        self.llm = llm
+
+    def explain(self, repo_path: str, description: str = "") -> Dict:
+        print("\n🗂️  Reading the repository...")
+        facts = RepoScanner(repo_path).scan()
+        print(f"   {len(facts['files'])} files, {len(facts['python'])} of them Python")
+
+        facts["file_notes"] = self._describe_files(facts)
+        facts["overview"] = self._overview(facts, description)
+        return facts
+
+    def _describe_files(self, facts: Dict) -> Dict[str, str]:
+        """One line about each important file"""
+        python = facts["python"]
+        starts = [e["file"] for e in facts["entry_points"]]
+        first = starts[0] if starts else None
+        files = [
+            f for f, info in python.items()
+            if not is_test_file(f) and info["start"] and not f.endswith("__init__.py")
+        ]
+        files.sort(key=lambda f: (f != first, -len(python[f]["imported_by"]), f not in starts, f))
+
+        notes = {}
+        for path in files[:MAX_FILES]:
+            info = python[path]
+            if info["error"]:
+                notes[path] = f"⚠️ Python cannot read this file: {info['error']}"
+            elif info["doc"]:
+                notes[path] = self._first_sentence(info["doc"])  # the author already explained it
+            else:
+                print(f"   Explaining {path}...")
+                notes[path] = self._describe_file(path, info)
+        return notes
+
+    def _describe_file(self, path: str, info: Dict) -> str:
+        modules = sorted({module.split(".")[0] for level, module, _ in info["imports"] if module and not level})
+        prompt = f"""Describe what this Python file is for, in one short sentence of at most 20 words.
+Use only the facts below. Do not guess. Start with a verb, like "Loads", "Trains" or "Shows".
+
+File: {path}
+Classes: {', '.join(info['classes'][:15]) or 'none'}
+Functions: {', '.join(info['functions'][:25]) or 'none'}
+Imports: {', '.join(modules[:20]) or 'none'}
+Start of the code:
+{info['start']}
+
+Sentence:"""
+        try:
+            return self._first_sentence(self.llm.generate(prompt, task="explain", temperature=0.1, max_tokens=80))
+        except LLMError as e:
+            return f"(no description: {e})"
+
+    def _overview(self, facts: Dict, description: str) -> str:
+        """A short summary of the whole project"""
+        notes = "\n".join(f"- {path}: {note}" for path, note in facts["file_notes"].items())
+        # Badges, pictures and HTML say nothing about the project
+        readme = re.sub(r"!\[[^\]]*\]\([^)]*\)|<[^>]+>|```.*?```", "", facts["readme"], flags=re.DOTALL)
+        readme = re.sub(r"\n\s*\n+", "\n\n", readme).strip()
+        prompt = f"""Explain this software project to a developer who has never seen it.
+
+Description: {description or 'none'}
+
+README:
+{readme[:5000] or 'This project has no README.'}
+
+Main files:
+{notes[:4000] or 'none'}
+
+Write 3 to 5 plain sentences: what the project does, who it is for, and how its main parts work together.
+Use only the information above. Do not explain how to install or run it. Do not use headings or lists."""
+        print("   Writing the overview...")
+        try:
+            return self.llm.generate(prompt, task="explain", temperature=0.2, max_tokens=400).strip()
+        except LLMError as e:
+            return f"(no overview: {e})"
+
+    @staticmethod
+    def _first_sentence(text: str) -> str:
+        paragraph = " ".join(text.strip().split("\n\n")[0].split()).strip("\"' ")
+        sentence = re.split(r"(?<=[.!?])\s+(?=[A-Z])", paragraph)[0]
+        return sentence if len(sentence) <= 200 else sentence[:197] + "..."
+
+
+def format_report(name: str, facts: Dict) -> str:
+    """Turn the collected facts into text for the terminal"""
+    lines: List[str] = []
+
+    def section(title: str) -> None:
+        lines.extend(["", "=" * 60, title, "=" * 60])
+
+    section(f"📘 {name}")
+    lines.append(facts["overview"])
+
+    section("📁 Folder structure")
+    lines.append(facts["tree"])
+
+    section("📄 What the files do")
+    if facts["file_notes"]:
+        lines += [f"• {path}\n    {note}" for path, note in facts["file_notes"].items()]
+        described = [f for f, i in facts["python"].items() if not is_test_file(f) and i["start"] and not f.endswith("__init__.py")]
+        if len(described) > len(facts["file_notes"]):
+            lines.append(f"... and {len(described) - len(facts['file_notes'])} more Python files")
+    else:
+        lines.append("No Python code found. PatchCrew only explains Python files for now.")
+
+    section("▶️  How to run it")
+    step = 1
+    for command in facts["install"]:
+        lines.append(f"{step}. Install:  {command}")
+        step += 1
+    if facts["env_vars"]:
+        lines.append(f"{step}. Settings the code reads (some may be optional):  {', '.join(facts['env_vars'])}")
+        step += 1
+    entries = facts["entry_points"]
+    if entries:
+        lines.append(f"{step}. Run:  {entries[0]['command']}")
+        if len(entries) > 1:
+            lines.append("\nOther files you can run:")
+            lines += [f"   {e['command']}" for e in entries[1:7]]
+            if len(entries) > 7:
+                lines.append(f"   ... and {len(entries) - 7} more")
+    elif facts["python"]:
+        lines.append("No file to start was found. This is probably a library that other code imports.")
+    else:
+        lines.append("Nothing to run was found.")
+    if facts["notebooks"]:
+        lines.append(f"\nNotebooks to open in Jupyter:  {', '.join(facts['notebooks'][:5])}")
+    if facts["docker"]:
+        lines.append(f"\nDocker files:  {', '.join(facts['docker'])}")
+    if facts["readme_commands"]:
+        lines.append("\nCommands from the README:")
+        lines += [f"   {c}" for c in facts["readme_commands"][:10]]
+    for missing in facts["readme_missing_files"]:
+        lines.append(f"⚠️ The README says to run {missing}, but that file does not exist")
+    return "\n".join(lines)

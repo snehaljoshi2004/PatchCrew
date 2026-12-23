@@ -2,6 +2,7 @@ import re
 from typing import Dict, List
 
 from tools.code_search import CodeSearch
+from tools.repo_scanner import is_test_file
 from utils.github_helper import GitHubHelper
 from utils.llm import LocalLLM
 
@@ -105,7 +106,7 @@ class AnalyzerAgent:
         # Files named in the issue come first, and tests come after the code they test
         return sorted(
             files.values(),
-            key=lambda f: (f["file"] not in named, self._is_test(f["file"]), -f["score"], f["file"]),
+            key=lambda f: (f["file"] not in named, is_test_file(f["file"]), -f["score"], f["file"]),
         )
 
     @staticmethod
@@ -114,14 +115,6 @@ class AnalyzerAgent:
         return any(
             f"/{path}".endswith(f"/{m.removeprefix('./').lstrip('/')}") or m.endswith(f"/{path}")
             for m in mentioned
-        )
-
-    @staticmethod
-    def _is_test(path: str) -> bool:
-        *folders, name = path.split("/")
-        return (
-            "tests" in folders or "test" in folders
-            or name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
         )
 
     def _generate_analysis(self, issue: Dict, files: List[Dict]) -> str:
@@ -151,4 +144,4 @@ Answer briefly:
 2. Which file most likely contains it?
 3. What kind of fix is needed?"""
 
-        return self.llm.generate(prompt, temperature=0.3, max_tokens=800)
+        return self.llm.generate(prompt, task="explain", temperature=0.3, max_tokens=800)

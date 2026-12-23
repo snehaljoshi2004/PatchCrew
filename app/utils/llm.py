@@ -1,4 +1,13 @@
+from typing import Dict
+
 import requests
+
+# Which model does which kind of work. Agents ask for a task, never for a model.
+MODELS = {
+    "explain": "llama3.2:3b",      # short descriptions and summaries: speed matters
+    "fix": "qwen2.5-coder:7b",     # changing code: needs a model made for code
+    "test": "qwen2.5-coder:7b",    # writing tests
+}
 
 
 class LLMError(Exception):
@@ -8,29 +17,29 @@ class LLMError(Exception):
 class LocalLLM:
     """Local LLM using Ollama"""
 
-    def __init__(self, model: str = "qwen2.5-coder:7b", base_url: str = "http://localhost:11434"):
-        self.model = model
+    def __init__(self, models: Dict[str, str] = MODELS, base_url: str = "http://localhost:11434"):
+        self.models = models
         self.base_url = base_url
 
     def test_connection(self) -> bool:
-        """Check that Ollama is running and the model is installed"""
+        """Check that Ollama is running and every model is installed"""
         try:
             response = requests.get(f"{self.base_url}/api/tags", timeout=5)
             response.raise_for_status()
-            installed = [m["name"] for m in response.json().get("models", [])]
+            installed = {m["name"] for m in response.json().get("models", [])}
         except requests.exceptions.RequestException as e:
             print(f"   Cannot reach Ollama at {self.base_url}: {e}")
             return False
 
-        if self.model not in installed:
-            print(f"   Model not installed. Run: ollama pull {self.model}")
-            return False
-        return True
+        missing = sorted(set(self.models.values()) - installed)
+        for model in missing:
+            print(f"   Model not installed. Run: ollama pull {model}")
+        return not missing
 
-    def generate(self, prompt: str, temperature: float = 0.7, max_tokens: int = 4000) -> str:
-        """Generate text using the local LLM. Raises LLMError if it fails."""
+    def generate(self, prompt: str, task: str, temperature: float = 0.7, max_tokens: int = 4000) -> str:
+        """Generate text with the model chosen for this task. Raises LLMError if it fails."""
         payload = {
-            "model": self.model,
+            "model": self.models[task],
             "prompt": prompt,
             "stream": False,
             "options": {

@@ -1,0 +1,338 @@
+"""Collects facts about a cloned repository by reading its code. No AI is used here."""
+
+import ast
+import re
+import warnings
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+from git import Repo
+
+ENTRY_NAMES = ["main.py", "app.py", "web_ui.py", "run.py", "server.py", "cli.py"]
+# Programs in these folders are extras, not the project itself
+SIDE_FOLDERS = {"examples", "example", "scripts", "docs", "benchmarks", "tools"}
+# Set by the operating system, not by the user of the project
+SYSTEM_ENV_VARS = {"HOME", "PATH", "USER", "USERNAME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "SHELL"}
+RUN_TOOLS = r"(?:python3?|py|streamlit|uvicorn|gunicorn|flask|docker|docker-compose|jupyter|ollama)"
+
+
+def is_test_file(path: str) -> bool:
+    *folders, name = path.split("/")
+    return (
+        "tests" in folders or "test" in folders
+        or name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+    )
+
+
+class RepoScanner:
+    """Finds the structure, entry points and requirements of a repository"""
+
+    def __init__(self, repo_path: str):
+        self.root = Path(repo_path)
+        with Repo(repo_path) as repo:
+            tracked = repo.git.ls_files("-z").split("\0")
+        # Links are skipped so a repository can never make us read files outside it
+        self.files = sorted(
+            f for f in tracked
+            if f and (self.root / f).is_file() and not (self.root / f).is_symlink()
+        )
+        self.python = {f: self._parse(f) for f in self.files if f.endswith(".py")}
+        self._link_imports()
+
+    def scan(self) -> Dict:
+        readme = next((f for f in self.files if f.lower() in ("readme.md", "readme.rst", "readme.txt", "readme")), None)
+        readme_text = self.read(readme) if readme else ""
+        commands = self._readme_commands(readme_text)
+        return {
+            "files": self.files,
+            "tree": self._tree(),
+            "python": self.python,
+            "entry_points": self._entry_points(commands),
+            "install": self._install_commands(),
+            "env_vars": self._env_vars(),
+            "notebooks": [f for f in self.files if f.endswith(".ipynb")],
+            "docker": [f for f in self.files if re.fullmatch(r"dockerfile|(docker-)?compose\.ya?ml", Path(f).name.lower())],
+            "readme": readme_text,
+            "readme_commands": commands,
+            "readme_missing_files": self._missing_files(commands),
+        }
+
+    def read(self, path: str) -> str:
+        return (self.root / path).read_text(encoding="utf-8-sig", errors="replace")
+
+    # ---------- Python files ----------
+
+    def _parse(self, path: str) -> Dict:
+        """Read the useful facts from one Python file"""
+        info = {
+            "start": "", "doc": "", "functions": [], "classes": [], "imports": [], "imported_by": [],
+            "error": None, "edits_path": False, "run_as": None, "app_name": None, "env_vars": [],
+        }
+        source = self.read(path)
+        info["start"] = source.strip()[:1200]
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # old-style escapes in the scanned code
+                tree = ast.parse(source)
+        except (SyntaxError, ValueError) as e:
+            info["error"] = f"line {e.lineno}: {e.msg}" if isinstance(e, SyntaxError) else str(e)
+            return info
+
+        info["doc"] = (ast.get_docstring(tree) or "").strip()
+        info["functions"] = [n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        info["classes"] = [n.name for n in tree.body if isinstance(n, ast.ClassDef)]
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                info["imports"] += [(0, a.name, None) for a in node.names]
+            elif isinstance(node, ast.ImportFrom):
+                info["imports"] += [(node.level, node.module or "", a.name) for a in node.names]
+        info["env_vars"] = sorted(self._env_names(tree) - SYSTEM_ENV_VARS)
+        info["edits_path"] = any(
+            isinstance(n, ast.Call) and ast.unparse(n.func) in ("sys.path.insert", "sys.path.append")
+            for n in ast.walk(tree)
+        )
+        info["run_as"], info["app_name"] = self._how_it_runs(tree)
+        return info
+
+    @staticmethod
+    def _env_names(tree: ast.AST) -> set:
+        """Names read with os.getenv("X"), os.environ.get("X") or os.environ["X"]"""
+        names = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call) and node.args:
+                if re.fullmatch(r"(os\.)?(getenv|environ\.get)", ast.unparse(node.func)):
+                    key = node.args[0]
+                else:
+                    continue
+            elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
+                if not re.fullmatch(r"(os\.)?environ", ast.unparse(node.value)):
+                    continue
+                key = node.slice
+            else:
+                continue
+            if isinstance(key, ast.Constant) and isinstance(key.value, str):
+                names.add(key.value)
+        return names
+
+    @staticmethod
+    def _how_it_runs(tree: ast.Module) -> Tuple[Optional[str], Optional[str]]:
+        """Decide if a file can be started, and with what"""
+        streamlit_names, guard, runs_code, web_app = set(), False, False, None
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                streamlit_names |= {a.asname or a.name for a in node.names if a.name == "streamlit"}
+
+        uses_streamlit = False
+        for node in tree.body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Import, ast.ImportFrom)):
+                continue
+            if isinstance(node, ast.If) and "__name__" in ast.unparse(node.test):
+                guard = True
+            if any(isinstance(n, ast.Name) and n.id in streamlit_names for n in ast.walk(node)):
+                uses_streamlit = True
+            if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call) and isinstance(node.targets[0], ast.Name):
+                maker = ast.unparse(node.value.func).split(".")[-1]
+                if maker in ("FastAPI", "Flask"):
+                    web_app = (maker.lower(), node.targets[0].id)
+            is_call = isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+            if is_call or isinstance(node, (ast.For, ast.While, ast.With)):
+                runs_code = True
+
+        if streamlit_names and (uses_streamlit or guard):
+            return "streamlit", None
+        if web_app and web_app[0] == "fastapi" and not guard:
+            return web_app
+        if guard:
+            return "python", None
+        if web_app:
+            return web_app
+        return ("script", None) if runs_code else (None, None)
+
+    def _link_imports(self) -> None:
+        """Work out which files of the repository import each other"""
+        for path, info in self.python.items():
+            info["uses"], info["run_from"] = [], None
+            folder = Path(path).parent
+            for level, module, name in info["imports"]:
+                if level:
+                    bases = [folder.joinpath(*[".."] * (level - 1))]
+                    info["run_from"] = info["run_from"] or "."
+                else:
+                    bases = [folder, *folder.parents, Path("src")]
+                target, base = self._find_module(module, name, bases)
+                if target is None or target == path:
+                    continue
+                # The import only works when Python starts from this parent folder
+                if not level and base in folder.parents and not info["edits_path"]:
+                    info["run_from"] = base.as_posix()
+                if target not in info["uses"]:
+                    info["uses"].append(target)
+                    self.python[target]["imported_by"].append(path)
+
+    def _find_module(self, module: str, name: Optional[str], bases: List[Path]) -> Tuple[Optional[str], Optional[Path]]:
+        parts = module.split(".") if module else []
+        options = [parts + [name], parts] if name else [parts]
+        for base in bases:
+            for option in options:
+                if not option:
+                    continue
+                target = Path(self._normal(base.joinpath(*option)))
+                for candidate in (f"{target.as_posix()}.py", f"{target.as_posix()}/__init__.py"):
+                    if candidate in self.python:
+                        return candidate, base
+        return None, None
+
+    @staticmethod
+    def _normal(path: Path) -> str:
+        """Resolve '..' without touching the disk"""
+        parts = []
+        for part in path.parts:
+            if part == ".." and parts:
+                parts.pop()
+            elif part != "..":
+                parts.append(part)
+        return "/".join(parts) or "."
+
+    # ---------- How to run ----------
+
+    def _entry_points(self, readme_commands: List[str]) -> List[Dict]:
+        """Files the user can start, the most likely one first"""
+        entries = []
+        for path, info in self.python.items():
+            name = Path(path).name
+            folders = path.split("/")[:-1]
+            if is_test_file(path) or name in ("setup.py", "__init__.py", "conf.py"):
+                continue
+            module = path[:-3].replace("/", ".")
+            # The author's own command is the best one, when the README has it
+            written = [c for c in readme_commands if {path, f"./{path}", module} & set(c.replace("\\", "/").split())]
+            if not info["run_as"] and not written:
+                continue
+            if info["run_as"] == "streamlit" and "pages" in folders:
+                continue  # Streamlit opens these pages from the main file
+            if info["imported_by"] and not written and info["run_as"] in ("script", "streamlit"):
+                continue  # a helper file, not a starting point
+            entries.append({"file": path, "command": min(written, key=len) if written else self._command(path, info)})
+
+        def rank(entry: Dict):
+            path, info = entry["file"], self.python[entry["file"]]
+            name = Path(path).name
+            return (
+                bool(SIDE_FOLDERS & set(path.split("/")[:-1])),
+                name != "manage.py",
+                info["run_as"] not in ("streamlit", "fastapi", "flask"),
+                name not in ENTRY_NAMES,
+                info["run_as"] in ("script", None),
+                bool([f for f in info["imported_by"] if not is_test_file(f)]),
+                path.count("/"),
+                path,
+            )
+        return sorted(entries, key=rank)
+
+    def _command(self, path: str, info: Dict) -> str:
+        def quote(text: str) -> str:
+            return f'"{text}"' if " " in text else text
+
+        run_from = info["run_from"]
+        if run_from == "." and path.startswith("src/") and "src/__init__.py" not in self.python:
+            run_from = "src"  # "src" only holds the package, it is not part of its name
+        folder, _, name = path.rpartition("/")
+        inner = path if run_from in (None, ".") else path[len(run_from) + 1:]
+        module = inner[:-3].replace("/", ".")
+        place = f"   (from inside the {run_from} folder)" if run_from not in (None, ".") else ""
+
+        if name == "manage.py":
+            return f"python {quote(path)} runserver"
+        if info["run_as"] == "streamlit":
+            return f"streamlit run {quote(path)}"
+        if info["run_as"] == "fastapi":
+            if run_from or not folder:
+                return f"uvicorn {module}:{info['app_name']}{place}"
+            return f"uvicorn {name[:-3]}:{info['app_name']} --app-dir {quote(folder)}"
+        if info["run_as"] == "flask":
+            return f"flask --app {module if run_from else quote(path)} run{place}"
+        if run_from and "/" in path:
+            return f"python -m {module}{place}"
+        return f"python {quote(path)}"
+
+    def _install_commands(self) -> List[str]:
+        """Commands that install what the project needs"""
+        found = [
+            f for f in self.files
+            if re.fullmatch(r"requirements\.txt", Path(f).name.lower()) and f.split("/")[0].lower() not in ("docs", "doc")
+        ]
+        commands = [f'pip install -r "{f}"' if " " in f else f"pip install -r {f}" for f in found]
+        if not commands and {"pyproject.toml", "setup.py"} & set(self.files):
+            commands.append("pip install .")
+        for name in ("environment.yml", "environment.yaml"):
+            if name in self.files:
+                commands.append(f"conda env create -f {name}")
+        return commands
+
+    def _env_vars(self) -> List[str]:
+        return sorted({v for path, info in self.python.items() if not is_test_file(path) for v in info["env_vars"]})
+
+    @staticmethod
+    def _readme_commands(text: str) -> List[str]:
+        """Run commands written in the README's code blocks"""
+        commands = []
+        for block in re.findall(r"```[^\n]*\n(.*?)```", text, re.DOTALL):
+            block = re.sub(r"\s*[\\`^]\s*\n\s*", " ", block)  # join commands split over lines
+            for line in block.splitlines():
+                line = re.sub(r"^\s*(\$|>|PS>)\s*", "", line)
+                line = re.sub(r"\s+#.*$", "", line).strip()
+                if re.match(rf"{RUN_TOOLS}\s+\S", line) and not re.match(r"python3?\s+-m\s+(venv|pip)\b", line):
+                    if line not in commands:
+                        commands.append(line)
+        return commands
+
+    def _missing_files(self, commands: List[str]) -> List[str]:
+        """Python files that the README says to run but that do not exist"""
+        missing = []
+        for command in commands:
+            for name in re.findall(r"(?:^|\s)([\w./\\-]+\.py)\b", command):
+                wanted = "/" + name.replace("\\", "/").removeprefix("./").lstrip("/")
+                if name not in missing and not any(f"/{f}".endswith(wanted) for f in self.python):
+                    missing.append(name)
+        return missing
+
+    # ---------- Folder tree ----------
+
+    def _tree(self, max_lines: int = 100) -> str:
+        """Draw the folder structure, showing fewer levels when the project is large"""
+        root: Dict = {}
+        for path in self.files:
+            node = root
+            *folders, name = path.split("/")
+            for folder in folders:
+                node = node.setdefault(folder + "/", {})
+            node[name] = None
+
+        depth = max((f.count("/") for f in self.files), default=0) + 1
+        lines = self._draw(root, depth)
+        while len(lines) > max_lines and depth > 1:
+            depth -= 1
+            lines = self._draw(root, depth)
+        return "\n".join(lines)
+
+    def _draw(self, node: Dict, depth: int, prefix: str = "", max_files: int = 12) -> List[str]:
+        folders = [n for n in node if node[n] is not None]
+        files = [n for n in node if node[n] is None]
+        if len(files) > max_files:
+            # Code is what matters here, so data files are hidden first
+            files.sort(key=lambda n: (not n.endswith(".py"), n))
+            files = files[:max_files] + [f"... {len(files) - max_files} more files"]
+
+        lines = []
+        names = folders + files
+        for i, name in enumerate(names):
+            last = i == len(names) - 1
+            inside = node.get(name)
+            closed = f"  ({self._count(inside)} files)" if inside and depth == 1 else ""
+            lines.append(f"{prefix}{'└── ' if last else '├── '}{name}{closed}")
+            if inside and depth > 1:
+                lines += self._draw(inside, depth - 1, prefix + ("    " if last else "│   "))
+        return lines
+
+    def _count(self, node: Dict) -> int:
+        return sum(1 if inside is None else self._count(inside) for inside in node.values())
