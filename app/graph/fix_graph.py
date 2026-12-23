@@ -262,7 +262,9 @@ class _Copy:
         shutil.copytree(self.scanner.root, self.folder, dirs_exist_ok=True, symlinks=True)
         os.chmod(self.folder, 0o755)  # the tests run as another user
         for path, text in self.files.items():
-            self.scanner.write_exact(Path(self.folder), path, text)
+            target = Path(self.folder, path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(self.scanner.encode_exact(path, text))
         subprocess.run(["git", "add", "-A", "-N"], cwd=self.folder, capture_output=True)
         return self.folder
 

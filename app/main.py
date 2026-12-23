@@ -35,7 +35,18 @@ def show_fix(result: dict) -> None:
         print("Not checked:")
         for line in result["unproven"]:
             print(f"   - {line}")
-    print("\nNothing has been changed on GitHub.")
+
+
+def offer_pull_request(crew: PatchCrew, problem: dict, result: dict) -> None:
+    if not result["fixed"]:
+        return
+    if not crew.can_open_pull_request():
+        print("\nNothing was changed on GitHub. Pull requests only work for repositories that you can change.")
+        return
+    if input("\nOpen a pull request with this change? (y/n): ").strip().lower() == "y":
+        print(f"Pull request: {crew.open_pull_request(problem, result)}")
+    else:
+        print("Nothing was changed on GitHub.")
 
 
 def choose(result: dict) -> list:
@@ -55,11 +66,15 @@ def fix_problems(crew: PatchCrew, result: dict) -> None:
         answer = input(f"\nWhich problem should be fixed? (for example {example}, or Enter to go back): ").strip()
         if not answer:
             return
+        if f"#{answer}" in problems and answer not in problems:
+            answer = f"#{answer}"
         if answer not in problems:
             print("There is no problem with that number")
             continue
         try:
-            show_fix(crew.fix(problems[answer]))
+            fix = crew.fix(problems[answer])
+            show_fix(fix)
+            offer_pull_request(crew, problems[answer], fix)
         except CREW_ERRORS as e:
             print(f"Error: {e}")
 

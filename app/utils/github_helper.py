@@ -1,3 +1,4 @@
+import base64
 import os
 import re
 import shutil
@@ -6,7 +7,7 @@ import tempfile
 from typing import Dict, List, Optional, Tuple
 
 from git import GitCommandError, Repo
-from github import Auth, Github, GithubException
+from github import Auth, Github, GithubException, InputGitTreeElement
 
 MAX_REPO_MB = 500
 
@@ -45,7 +46,8 @@ class GitHubHelper:
         """Fetch basic facts, and make sure the repository exists and is not too large"""
         try:
             data = self.github.get_repo(f"{owner}/{repo}")
-            info = {"name": data.full_name, "description": data.description or "", "clone_url": data.clone_url}
+            info = {"name": data.full_name, "description": data.description or "", "clone_url": data.clone_url,
+                    "can_push": bool(data.permissions and data.permissions.push)}
             size_mb = data.size / 1024
         except GithubException as e:
             raise self._explain(e, f"Could not open {owner}/{repo}") from e
@@ -77,6 +79,36 @@ class GitHubHelper:
         except GithubException as e:
             raise self._explain(e, "Could not read the open issues") from e
         return found[:limit]
+
+    def open_pull_request(self, name: str, repo_path: str, branch: str, title: str, body: str, files: Dict[str, bytes]) -> str:
+        """Put the files on a new branch and open a pull request. The default branch is never changed."""
+        with Repo(repo_path) as clone:
+            start = clone.head.commit.hexsha
+            modes = {line.split("\t", 1)[1]: line.split()[0] for line in clone.git.ls_files("-s", "-z").split("\0") if line}
+        created = None
+        try:
+            repo = self.github.get_repo(name)
+            parent = repo.get_git_commit(start)
+            tree = []
+            for path, content in files.items():
+                blob = repo.create_git_blob(base64.b64encode(content).decode(), "base64")
+                tree.append(InputGitTreeElement(path, modes.get(path, "100644"), "blob", sha=blob.sha))
+            commit = repo.create_git_commit(title, repo.create_git_tree(tree, base_tree=parent.tree), [parent])
+            try:
+                created = repo.create_git_ref(f"refs/heads/{branch}", commit.sha)
+            except GithubException as e:
+                if e.status == 422:
+                    raise GitHubError(f"The branch {branch} already exists, probably from an earlier pull request. "
+                                      "Merge or close that one and delete its branch first.") from e
+                raise
+            return repo.create_pull(repo.default_branch, branch, title=title, body=body).html_url
+        except GithubException as e:
+            if created:
+                created.delete()  # do not leave a branch without a pull request
+            if e.status in (403, 404):
+                raise GitHubError(f"The token may not change {name}. On GitHub, edit the token: give it access to this repository "
+                                  "and set Contents and Pull requests to Read and write.") from e
+            raise self._explain(e, "Could not open the pull request") from e
 
     def clone_repo(self, clone_url: str) -> str:
         """Download the newest version of a repository into a temporary folder"""

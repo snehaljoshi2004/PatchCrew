@@ -69,14 +69,13 @@ class RepoScanner:
         except UnicodeDecodeError as e:
             raise ValueError(f"{path} is not saved as UTF-8, so PatchCrew cannot change it safely") from e
 
-    def write_exact(self, root: Path, path: str, text: str) -> None:
-        """Write a file with the line endings and marks that the original has"""
+    def encode_exact(self, path: str, text: str) -> bytes:
+        """Turn text into a file with the line endings and marks that the original has"""
         original = (self.root / path).read_bytes() if path in self.files else b""
         if b"\r\n" in original:
             text = text.replace("\n", "\r\n")
         mark = b"\xef\xbb\xbf" if original.startswith(b"\xef\xbb\xbf") else b""
-        (root / path).parent.mkdir(parents=True, exist_ok=True)
-        (root / path).write_bytes(mark + text.encode("utf-8"))
+        return mark + text.encode("utf-8")
 
     # ---------- Python files ----------
 

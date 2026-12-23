@@ -1,4 +1,5 @@
 import os
+import re
 from typing import Callable, Dict, Optional
 
 from dotenv import load_dotenv
@@ -38,6 +39,7 @@ class PatchCrew:
         self.github = GitHubHelper(self.token)
         self.repo_path: Optional[str] = None
         self.fixer: Optional[Fixer] = None
+        self.info: Dict = {}
 
     def check_setup(self) -> None:
         """Make sure Ollama and the GitHub token work. Raises an error that says what is wrong."""
@@ -52,7 +54,7 @@ class PatchCrew:
         self.close()
         owner, repo = self.github.parse_repo_url(url)
         issue_number = self.github.parse_issue_url(url)
-        info = self.github.get_repo_info(owner, repo)
+        info = self.info = self.github.get_repo_info(owner, repo)
         issue = self.github.get_issue(owner, repo, issue_number) if issue_number else None
         reported = [] if issue else self.github.get_open_issues(owner, repo)
 
@@ -91,6 +93,31 @@ class PatchCrew:
         if problem["rule"] in NOT_FIXABLE:
             raise ValueError(f"PatchCrew does not fix this one. {NOT_FIXABLE[problem['rule']]}")
         return self.fixer.fix(problem)
+
+    def can_open_pull_request(self) -> bool:
+        return bool(self.token and self.info.get("can_push"))
+
+    def open_pull_request(self, problem: Dict, result: Dict) -> str:
+        """Send an approved fix to GitHub as a pull request and return its address"""
+        def safe(text: str) -> str:
+            return text.replace("@", "@\u200b")  # do not notify people whose names are in the text
+
+        number = problem.get("number")
+        words = re.sub(r"[^a-z0-9]+", "-", problem["title"].lower()).strip("-")[:50].strip("-")
+        branch = f"patchcrew/issue-{number}" if number else f"patchcrew/{words}"
+        lines = [f"Fixes #{number}" if number else f"Fixes this problem: {safe(problem['title'])}"]
+        if problem.get("detail"):
+            lines += ["", safe(problem["detail"])]
+        lines += ["", "**Checked**", *(f"- {p}" for p in result["proof"])]
+        if result["unproven"]:
+            lines += ["", "**Not checked**", *(f"- {p}" for p in result["unproven"])]
+        lines += ["", "Opened by PatchCrew. Please read the change before you merge it."]
+
+        scanner = self.fixer.scanner
+        files = {path: scanner.encode_exact(path, text) for path, text in result["files"].items()}
+        self.log("Opening the pull request")
+        title = safe(f"Fix: {problem['title']}")[:120]
+        return self.github.open_pull_request(self.info["name"], self.repo_path, branch, title, "\n".join(lines), files)
 
     def close(self) -> None:
         """Delete the downloaded repository and its packages"""
