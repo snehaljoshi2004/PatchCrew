@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { Fragment, useEffect, useMemo, useRef, useState } from 'react'
 
 const COLORS = ['#9A89EA', '#55AEE0', '#E387B0', '#3DBB8E', '#E0A021', '#7C8DB5']
 const KIDS = 5    // connected files shown behind each file at first
@@ -66,6 +66,9 @@ const nameOf = (path) => {
   const parts = path.split('/')
   return parts.at(-1) === '__init__.py' ? parts.slice(-2).join('/') : parts.at(-1)
 }
+
+/** Long names may continue on the next line after a _ or -, not in the middle of a word */
+const breakable = (name) => name.split(/(?<=[_-])/).map((part, i) => <Fragment key={i}>{i > 0 && <wbr />}{part}</Fragment>)
 
 function colorFolders(files) {
   const folders = [...new Set(files.filter((f) => f.python && !f.empty && !f.test).map((f) => folderOf(f.path)).filter(Boolean))]
@@ -136,7 +139,7 @@ function Node({ path, file, missing, behind, isStart, picked, onPick, color }) {
   return (
     <button className={`node ${isStart ? 'start' : ''} ${file.broken ? 'broken' : ''}`} style={{ '--folder': color(path) }} aria-pressed={picked === path} title={path} onClick={() => onPick(path)}>
       {isStart && <strong>Start here</strong>}
-      <code>{nameOf(path)}</code>
+      <code>{breakable(nameOf(path))}</code>
       {file.label && <span>{file.label}</span>}
       {behind > 0 && <small>uses {behind} more</small>}
     </button>
@@ -144,11 +147,18 @@ function Node({ path, file, missing, behind, isStart, picked, onPick, color }) {
 }
 
 function Details({ file, files, onPick, canShow, onShow }) {
+  const box = useRef(null)
+  const first = useRef(true)
+  // In a large project the explanation can be out of sight, so bring it into view after a click
+  useEffect(() => {
+    if (first.current) first.current = false
+    else box.current.scrollIntoView({ block: 'nearest', behavior: 'smooth' })
+  }, [file])
   const usedBy = file.usedBy || []
   const uses = (file.uses || []).filter((l) => l.path && !files.get(l.path)?.empty)
   const links = (paths) => paths.slice(0, 12).map((p) => <button key={p} className="link" title={p} onClick={() => onPick(p)}>{nameOf(p)}</button>)
   return (
-    <section className="details" aria-live="polite">
+    <section ref={box} className="details" aria-live="polite">
       <div className="what">
         <h2><code>{file.path}</code></h2>
         <p>{file.note}</p>
@@ -195,7 +205,7 @@ function Folder({ node, path, open, start, picked, onPick, color }) {
       {node.files.filter((f) => f.path === start).concat(node.files.filter((f) => f.path !== start)).map((f) => (
         <li key={f.path}>
           <button className="row" aria-pressed={picked === f.path} onClick={() => onPick(f.path)}>
-            <span>{f.path.split('/').at(-1)}</span>
+            <span>{breakable(f.path.split('/').at(-1))}</span>
             {f.path === start && <em className="start">Start</em>}{f.broken && <em className="broken">Broken</em>}
           </button>
         </li>

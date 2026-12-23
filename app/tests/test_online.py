@@ -37,7 +37,7 @@ def ai(monkeypatch):
 
         @staticmethod
         def reply(prompt):
-            return Answer("main.py | Shows a menu with three choices. | Shows a menu\n- `camera.py` | Prints the word camera. | Prints a word\nnonsense")
+            return Answer("main.py | Shows a menu with three choices. | Shows a menu\n- `camera.py` | Prints the word camera. | Prints a word\nother.py | Prints the word other. | Load, Print\nnonsense")
 
     def request(method, url, **options):
         assert url == "https://ai.example/v1/chat/completions"  # Ollama is never asked
@@ -84,6 +84,8 @@ def test_one_project_needs_few_requests(ai, site):
     files = {f["path"]: f for f in project["files"]}
     assert len(ai.asked) <= 3
     assert files["main.py"]["note"] == "Shows a menu with three choices." and files["camera.py"]["label"] == "Prints a word"
+    assert files["other.py"]["label"] == "Prints the word other"  # a list of words says too little
+    assert "No other file uses these files: alone.py." in ai.asked[-1]
     before = len(ai.asked)
     run("open", url="github.com/me/menu")
     assert len(ai.asked) == before  # the same questions are not asked twice

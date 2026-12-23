@@ -23,10 +23,10 @@ if sys.version_info < (3, 11):  # before the other imports, which need it
 import uvicorn
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from starlette.middleware.trustedhost import TrustedHostMiddleware
 
 from agents.reviewer import serious_issues
 from crew import CREW_ERRORS, NOT_FIXABLE, NotABug, PatchCrew

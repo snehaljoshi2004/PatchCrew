@@ -116,9 +116,12 @@ function App() {
       <header>
         <a className="logo" href="#"><Logo />PatchCrew</a>
         {project && shown !== 'home' && (
-          <nav>{Object.entries(PAGES).map(([name, title]) => (
-            <a key={name} href={`#${name}`} className={name} aria-current={shown === name ? 'page' : undefined}>{title}</a>
+          <div>
+            <nav>{Object.entries(PAGES).map(([name, title]) => (
+              <a key={name} href={`#${name}`} className={name} aria-current={shown === name ? 'page' : undefined}>{title}</a>
           ))}</nav>
+            <a className="button" href="#">Check another project</a>
+          </div>
         )}
       </header>
       <main>
