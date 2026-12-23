@@ -4,9 +4,10 @@ import requests
 
 # Which model does which kind of work. Agents ask for a task, never for a model.
 MODELS = {
-    "explain": "llama3.2:3b",      # short descriptions and summaries: speed matters
-    "fix": "qwen2.5-coder:7b",     # changing code: needs a model made for code
-    "test": "qwen2.5-coder:7b",    # writing tests
+    "explain": "llama3.2:3b",         # summarizing text: speed matters
+    "read_code": "qwen2.5-coder:7b",  # saying what a file does: must understand code
+    "fix": "qwen2.5-coder:7b",        # changing code
+    "test": "qwen2.5-coder:7b",       # writing tests
 }
 
 

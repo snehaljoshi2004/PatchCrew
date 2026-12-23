@@ -38,6 +38,7 @@ class RepoScanner:
         )
         self.python = {f: self._parse(f) for f in self.files if f.endswith(".py")}
         self._link_imports()
+        self._find_env_vars()
 
     def scan(self) -> Dict:
         readme = next((f for f in self.files if f.lower() in ("readme.md", "readme.rst", "readme.txt", "readme")), None)
@@ -65,11 +66,11 @@ class RepoScanner:
     def _parse(self, path: str) -> Dict:
         """Read the useful facts from one Python file"""
         info = {
-            "start": "", "doc": "", "functions": [], "classes": [], "imports": [], "imported_by": [],
+            "outline": "", "doc": "", "functions": [], "classes": [], "imports": [], "imported_by": [],
             "error": None, "edits_path": False, "run_as": None, "app_name": None, "env_vars": [],
         }
         source = self.read(path)
-        info["start"] = source.strip()[:1200]
+        info["outline"] = source.strip()[:1500]
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")  # old-style escapes in the scanned code
@@ -86,7 +87,8 @@ class RepoScanner:
                 info["imports"] += [(0, a.name, None) for a in node.names]
             elif isinstance(node, ast.ImportFrom):
                 info["imports"] += [(node.level, node.module or "", a.name) for a in node.names]
-        info["env_vars"] = sorted(self._env_names(tree) - SYSTEM_ENV_VARS)
+        info["outline"] = self._outline(tree)
+        info["tree"] = tree
         info["edits_path"] = any(
             isinstance(n, ast.Call) and ast.unparse(n.func) in ("sys.path.insert", "sys.path.append")
             for n in ast.walk(tree)
@@ -95,24 +97,76 @@ class RepoScanner:
         return info
 
     @staticmethod
-    def _env_names(tree: ast.AST) -> set:
-        """Names read with os.getenv("X"), os.environ.get("X") or os.environ["X"]"""
-        names = set()
+    def _outline(tree: ast.Module, limit: int = 2500) -> str:
+        """What the file contains, without the details inside its functions"""
+        def signature(node) -> str:
+            doc = (ast.get_docstring(node) or "").strip().split("\n")[0]
+            args = "" if isinstance(node, ast.ClassDef) else f"({ast.unparse(node.args)})"
+            kind = "class" if isinstance(node, ast.ClassDef) else "def"
+            return f"{kind} {node.name}{args}" + (f"  # {doc}" if doc else "")
+
+        parts = []
+        functions = (ast.FunctionDef, ast.AsyncFunctionDef)
+        for node in tree.body:
+            if isinstance(node, functions):
+                parts.append(signature(node))
+            elif isinstance(node, ast.ClassDef):
+                parts.append(signature(node))
+                parts += ["    " + signature(n) for n in node.body if isinstance(n, functions)]
+            elif not isinstance(node, ast.Import):
+                text = ast.unparse(node)
+                parts.append(text if len(text) <= 300 else text[:300] + "...")
+        # Functions say the most, so they come before the other lines when space is short
+        parts.sort(key=lambda p: not p.lstrip().startswith(("class ", "def ")))
+        return "\n".join(parts)[:limit]
+
+    def _find_env_vars(self) -> None:
+        """Find the settings each file reads, also through helpers such as settings.text("X")"""
+        readers: Dict[str, set] = {path: set() for path in self.python}  # helper functions per file
+        trees = {path: info.pop("tree") for path, info in self.python.items() if "tree" in info}
+
+        found = True
+        while found:  # a helper can call another helper
+            found = False
+            for path, tree in trees.items():
+                for node in ast.walk(tree):
+                    if not isinstance(node, ast.FunctionDef) or node.name in readers[path] or not node.args.args:
+                        continue
+                    first = next((a.arg for a in node.args.args if a.arg not in ("self", "cls")), None)
+                    keys = self._env_keys(node, self._known_readers(path, readers))
+                    if any(isinstance(k, ast.Name) and k.id == first for k in keys):
+                        readers[path].add(node.name)
+                        found = True
+
+        for path, tree in trees.items():
+            keys = self._env_keys(tree, self._known_readers(path, readers))
+            names = {k.value for k in keys if isinstance(k, ast.Constant) and isinstance(k.value, str)}
+            self.python[path]["env_vars"] = sorted(names - SYSTEM_ENV_VARS)
+
+    def _known_readers(self, path: str, readers: Dict[str, set]) -> set:
+        """Ways this file can call the helpers: text(...) or settings.text(...)"""
+        names = set(readers[path])
+        for used in self.python[path]["uses"]:
+            module = Path(used).stem if Path(used).name != "__init__.py" else Path(used).parent.name
+            names |= {f"{module}.{name}" for name in readers[used]}
+            imported = {name for _, _, name in self.python[path]["imports"]}
+            names |= readers[used] & imported
+        return names
+
+    @staticmethod
+    def _env_keys(tree: ast.AST, helpers: set) -> List[ast.expr]:
+        """The X in os.getenv(X), os.environ.get(X), os.environ[X] and helper(X)"""
+        keys = []
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and node.args:
-                if re.fullmatch(r"(os\.)?(getenv|environ\.get)", ast.unparse(node.func)):
-                    key = node.args[0]
-                else:
-                    continue
+                function = ast.unparse(node.func)
+                if re.fullmatch(r"(os\.)?(getenv|environ\.get)", function) or function in helpers:
+                    keys.append(node.args[0])
             elif isinstance(node, ast.Subscript) and isinstance(node.ctx, ast.Load):
                 if not re.fullmatch(r"(os\.)?environ", ast.unparse(node.value)):
                     continue
-                key = node.slice
-            else:
-                continue
-            if isinstance(key, ast.Constant) and isinstance(key.value, str):
-                names.add(key.value)
-        return names
+                keys.append(node.slice)
+        return keys
 
     @staticmethod
     def _how_it_runs(tree: ast.Module) -> Tuple[Optional[str], Optional[str]]:
@@ -212,7 +266,8 @@ class RepoScanner:
                 continue  # Streamlit opens these pages from the main file
             if info["imported_by"] and not written and info["run_as"] in ("script", "streamlit"):
                 continue  # a helper file, not a starting point
-            entries.append({"file": path, "command": min(written, key=len) if written else self._command(path, info)})
+            position = readme_commands.index(written[0]) if written else len(readme_commands)
+            entries.append({"file": path, "position": position, "command": min(written, key=len) if written else self._command(path, info)})
 
         def rank(entry: Dict):
             path, info = entry["file"], self.python[entry["file"]]
@@ -222,6 +277,7 @@ class RepoScanner:
                 name != "manage.py",
                 info["run_as"] not in ("streamlit", "fastapi", "flask"),
                 name not in ENTRY_NAMES,
+                entry["position"],  # the order in which the README explains them
                 info["run_as"] in ("script", None),
                 bool([f for f in info["imported_by"] if not is_test_file(f)]),
                 path.count("/"),
