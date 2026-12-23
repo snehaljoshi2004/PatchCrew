@@ -1,6 +1,7 @@
 """Collects facts about a cloned repository by reading its code. No AI is used here."""
 
 import ast
+import difflib
 import re
 import warnings
 from pathlib import Path
@@ -13,6 +14,10 @@ ENTRY_NAMES = ["main.py", "app.py", "web_ui.py", "run.py", "server.py", "cli.py"
 SIDE_FOLDERS = {"examples", "example", "scripts", "docs", "benchmarks", "tools"}
 # Set by the operating system, not by the user of the project
 SYSTEM_ENV_VARS = {"HOME", "PATH", "USER", "USERNAME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP", "SHELL"}
+# Larger or deeper files are generated or hostile, and could use up all memory
+MAX_FILE_BYTES = 1_000_000
+MAX_DEPTH = 200
+MAX_PYTHON_FILES = 3000
 RUN_TOOLS = r"(?:python3?|py|streamlit|uvicorn|gunicorn|flask|docker|docker-compose|jupyter|ollama)"
 
 
@@ -30,12 +35,14 @@ class RepoScanner:
     def __init__(self, repo_path: str):
         self.root = Path(repo_path)
         with Repo(repo_path) as repo:
-            tracked = repo.git.ls_files("-z").split("\0")
-        # Links are skipped so a repository can never make us read files outside it
-        self.files = sorted(
-            f for f in tracked
-            if f and (self.root / f).is_file() and not (self.root / f).is_symlink()
-        )
+            tracked = [line.split("\t", 1) for line in repo.git.ls_files("-s", "-z").split("\0") if line]
+        # Links (120000) are skipped so a repository can never make us read or change files outside it
+        self.files = sorted({
+            path for mode, path in tracked
+            if not mode.startswith("120000") and (self.root / path).is_file() and not (self.root / path).is_symlink()
+        })
+        if sum(f.endswith(".py") for f in self.files) > MAX_PYTHON_FILES:
+            raise ValueError(f"This repository has more than {MAX_PYTHON_FILES} Python files, which is too many for PatchCrew")
         self.trees: Dict[str, ast.Module] = {}
         self.python = {f: self._parse(f) for f in self.files if f.endswith(".py")}
         self._link_imports()
@@ -73,7 +80,16 @@ class RepoScanner:
         """Turn text into a file with the line endings and marks that the original has"""
         original = (self.root / path).read_bytes() if path in self.files else b""
         if b"\r\n" in original:
-            text = text.replace("\n", "\r\n")
+            old = original.decode("utf-8-sig").split("\n")
+            new = text.split("\n")
+            usual = "\r" if original.count(b"\r\n") * 2 >= original.count(b"\n") else ""
+            endings = [usual] * (len(new) - 1) + [""]
+            # Lines keep the ending they had, so a file with mixed endings only changes where it should
+            matcher = difflib.SequenceMatcher(None, [x.removesuffix("\r") for x in old], new, autojunk=False)
+            for _, old_from, old_to, new_from, new_to in matcher.get_opcodes():
+                for i, j in zip(range(old_from, old_to), range(new_from, new_to)):
+                    endings[j] = "\r" if old[i].endswith("\r") else ""
+            text = "\n".join(line + ending for line, ending in zip(new, endings))
         mark = b"\xef\xbb\xbf" if original.startswith(b"\xef\xbb\xbf") else b""
         return mark + text.encode("utf-8")
 
@@ -83,15 +99,25 @@ class RepoScanner:
         """Read the useful facts from one Python file"""
         info = {
             "outline": "", "doc": "", "functions": [], "classes": [], "imports": [], "imported_by": [],
-            "error": None, "edits_path": False, "run_as": None, "app_name": None, "env_vars": [],
+            "error": None, "skipped": False, "edits_path": False, "run_as": None, "app_name": None, "env_vars": [],
         }
+        size = (self.root / path).stat().st_size
+        if size > MAX_FILE_BYTES:
+            info["error"], info["skipped"] = f"it is too large to check ({size / 1_000_000:.1f} MB)", True
+            return info
         source = self.read(path)
         info["outline"] = source.strip()[:1500]
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")  # old-style escapes in the scanned code
                 tree = ast.parse(source)
+            if self._depth(tree) > MAX_DEPTH:
+                raise RecursionError
+        except (RecursionError, MemoryError):
+            info["error"], info["skipped"] = "its code is nested too deeply to check", True
+            return info
         except (SyntaxError, ValueError) as e:
+            info["skipped"] = "nested" in str(e) or "complex" in str(e)  # would crash the scanning tools too
             info["error"] = f"line {e.lineno}: {e.msg}" if isinstance(e, SyntaxError) else str(e)
             return info
 
@@ -111,6 +137,14 @@ class RepoScanner:
         )
         info["run_as"], info["app_name"] = self._how_it_runs(tree)
         return info
+
+    @staticmethod
+    def _depth(tree: ast.AST) -> int:
+        level, depth = [tree], 0
+        while level and depth <= MAX_DEPTH:
+            level = [child for node in level for child in ast.iter_child_nodes(node)]
+            depth += 1
+        return depth
 
     @staticmethod
     def _outline(tree: ast.Module, limit: int = 2500) -> str:

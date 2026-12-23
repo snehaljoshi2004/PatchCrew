@@ -1,21 +1,22 @@
 import ast
 import re
 from pathlib import Path
-from typing import Callable, Dict, List
+from typing import Callable, Dict, List, Tuple
 
 from agents.coder import CoderAgent
 from tools.repo_scanner import is_test_file
-from utils.llm import LocalLLM
+from utils.llm import ModelRouter
 
 
 class TesterAgent:
     """Writes a test that shows a reported bug"""
 
-    def __init__(self, llm: LocalLLM, log: Callable[[str], None] = print):
+    def __init__(self, llm: ModelRouter, log: Callable[[str], None] = print):
         self.llm = llm
         self.log = log
 
-    def write_test(self, issue: Dict, path: str, source: str, focus: List[str], module: str, feedback: str) -> str:
+    def write_test(self, issue: Dict, path: str, source: str, focus: List[str], module: str, feedback: str,
+                   last_try: bool = False) -> str:
         """Return the code of a test that fails now and passes once the bug is fixed"""
         prompt = f"""Write a pytest test that proves this bug exists.
 
@@ -33,10 +34,27 @@ Rules:
 - Check the correct behaviour that the report asks for. Do not check that the bug happens.
 - Import from the module like this: from {module} import ...
 - Call the real code. Do not copy it into the test, and use no internet, files or user input.
-- Write one to three short test functions. Answer only with the Python code."""
-        answer = self.llm.generate(prompt, task="test", temperature=0.2 if not feedback else 0.5, max_tokens=1200)
+- If the report would accept more than one result, choose the first one it names and test only that.
+- Write one short test function. Answer only with the Python code."""
+        answer = self.llm.generate(prompt, task="test", temperature=0.2 if not feedback else 0.5, max_tokens=1200,
+                                   last_try=last_try)
         blocks = re.findall(r"```(?:python|py)?[ \t]*\n(.*?)```", answer, re.DOTALL)
         return (max(blocks, key=len) if blocks else answer).strip() + "\n"
+
+    @staticmethod
+    def keep_one(code: str, failing: List[str]) -> Tuple[str, List[str]]:
+        """Keep only the first of several tests that fail because of the bug.
+
+        Such tests can ask for different results, and then no fix could ever pass them all.
+        Returns the shorter code and the names of the tests that were left out.
+        """
+        names = {re.sub(r"\[.*", "", test).split("::")[-1] for test in failing}
+        found = [n for n in ast.parse(code).body if isinstance(n, ast.FunctionDef) and n.name in names]
+        lines = code.split("\n")
+        for node in reversed(found[1:]):
+            first = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+            del lines[first - 1:node.end_lineno]
+        return "\n".join(lines).strip() + "\n", [n.name for n in found[1:]]
 
     @staticmethod
     def problem_with(code: str, module: str) -> str:

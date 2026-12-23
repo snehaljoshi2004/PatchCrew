@@ -8,6 +8,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+from collections import Counter
 from pathlib import Path
 from typing import Callable, Dict, List, TypedDict
 
@@ -18,9 +19,17 @@ from agents.tester import TesterAgent
 from tools.issue_scanner import IssueScanner
 from tools.repo_scanner import RepoScanner, is_test_file
 from tools.sandbox import Sandbox, SandboxError
-from utils.llm import LocalLLM
+from utils.llm import ModelRouter
 
 MAX_TRIES = 3
+
+# Comments that only switch a check off
+SILENCERS = re.compile(r"#\s*(noqa|nosec|type:\s*ignore|pylint:|ruff:|pragma:|mypy:)", re.IGNORECASE)
+# Code that can run other programs, use the internet or delete files
+POWERFUL = re.compile(
+    r"^(exec|eval|compile|__import__|importlib\.import_module|os\.(system|popen|exec\w*|spawn\w*|remove|unlink|rmdir|removedirs)"
+    r"|shutil\.(rmtree|move)|subprocess\.\w+|socket\.\w+|urllib\.request\.\w+|requests\.\w+|httpx\.\w+|pickle\.loads?"
+    r"|marshal\.loads?|ctypes\.\w+|base64\.b\w*decode|(\w+\.)*(urlopen|unlink|rmtree|Popen|check_output))$")
 
 
 class FixState(TypedDict, total=False):
@@ -29,10 +38,12 @@ class FixState(TypedDict, total=False):
     test_path: str
     test_code: str
     test_tries: int
+    new_test_used: bool    # the test was already replaced once
     tries: int
     feedback: str          # why the last attempt was not accepted
     new_files: Dict[str, str]
-    status: str            # "retry", "ok" or "failed"
+    status: str            # "retry", "ok", "failed" or "bad test"
+    warnings: List[str]    # what the user must read before using the fix
     proof: List[str]       # what was checked
     unproven: List[str]    # what could not be checked
     reason: str
@@ -41,13 +52,13 @@ class FixState(TypedDict, total=False):
 class Fixer:
     """Fixes problems of one repository. The original files are never changed."""
 
-    def __init__(self, llm: LocalLLM, scanner: RepoScanner, issues: List[Dict], sandbox: Sandbox, log: Callable[[str], None] = print):
+    def __init__(self, llm: ModelRouter, scanner: RepoScanner, issues: List[Dict], sandbox: Sandbox, log: Callable[[str], None] = print):
         self.scanner = scanner
         self.sandbox = sandbox
         self.log = log
         self.coder = CoderAgent(llm, log)
         self.tester = TesterAgent(llm, log)
-        self.known = {self._key(i) for i in issues if i["severity"] != "low"}
+        self.known = {self.key(i) for i in issues if i["severity"] != "low"}
         self.failed_before = None  # tests that already failed before any change
         self.graph = self._build()
 
@@ -62,26 +73,27 @@ class Fixer:
         graph.add_conditional_edges("write_test", self._next("write_test", "write_fix"), ["write_test", "write_fix", END])
         graph.add_conditional_edges("write_fix", self._next("write_fix", "check"), ["write_fix", "check", END])
         graph.add_conditional_edges("check", self._next("write_fix", "run_tests"), ["write_fix", "run_tests", END])
-        graph.add_conditional_edges("run_tests", self._next("write_fix", END), ["write_fix", END])
+        graph.add_conditional_edges("run_tests", self._next("write_fix", END), ["write_fix", "write_test", END])
         return graph.compile()
 
     @staticmethod
     def _next(again: str, forward: str) -> Callable[[FixState], str]:
-        return lambda state: {"retry": again, "ok": forward, "failed": END}[state["status"]]
+        return lambda state: {"retry": again, "ok": forward, "failed": END, "bad test": "write_test"}[state["status"]]
 
     def fix(self, problem: Dict, path: str = "") -> Dict:
         """Try to fix a problem. Returns the changed files, the diff and what was proven."""
         state = self.graph.invoke({
             "problem": problem, "path": path or problem.get("file") or "", "tries": 0, "test_tries": 0,
-            "feedback": "", "new_files": {}, "proof": [], "unproven": [], "reason": "",
-        })
+            "feedback": "", "new_files": {}, "proof": [], "unproven": [], "warnings": [], "reason": "",
+        }, {"recursion_limit": 60})  # enough for every try, also after a new test
         fixed = state["status"] == "ok"
         files = dict(state["new_files"]) if fixed else {}
         if fixed and state.get("test_code"):
             files[state["test_path"]] = state["test_code"]
         return {
-            "fixed": fixed, "files": files, "diff": self._diff(files), "tries": state["tries"],
+            "fixed": fixed, "files": files, "diff": self.diff(files), "tries": state["tries"],
             "proof": state["proof"], "unproven": state["unproven"], "reason": state["reason"],
+            "warnings": self._powerful_code(files),
         }
 
     # ---------- Steps ----------
@@ -92,7 +104,8 @@ class Fixer:
         tries = state["test_tries"] + 1
         self.log(f"Writing a test that shows the bug (try {tries} of {MAX_TRIES})")
         module = self._module(path)
-        code = self.tester.write_test(issue, path, self._source(path), issue["keywords"], module, state["feedback"])
+        code = self.tester.write_test(issue, path, self._source(path), issue["keywords"], module, state["feedback"],
+                                      last_try=tries == MAX_TRIES)
         test_path = self.tester.test_path(self.scanner.files, issue["number"])
 
         problem = self.tester.problem_with(code, module)
@@ -108,8 +121,11 @@ class Fixer:
             if tries < MAX_TRIES:
                 return {"test_tries": tries, "feedback": problem, "status": "retry"}
             return {"test_tries": tries, "status": "failed", "reason": f"No test could show the bug. Last try: {problem}"}
+        code, left_out = self.tester.keep_one(code, result["failed"])
+        if left_out:
+            self.log(f"Keeping one test, because the others may ask for a different result: {', '.join(left_out)}")
         return {
-            "test_tries": tries, "test_path": test_path, "test_code": code, "feedback": "", "status": "ok",
+            "test_tries": tries, "test_path": test_path, "test_code": code, "feedback": "", "status": "ok", "tries": 0,
             "proof": ["A new test fails on the current code, so it shows the bug"],
         }
 
@@ -119,7 +135,7 @@ class Fixer:
         if problem.get("new_files"):  # the scanner already knows the exact fix
             if tries > 1:
                 return {"tries": tries - 1, "status": "failed", "reason": state["feedback"]}
-            self.log("Applying the fix, no AI needed")
+            self.log("The exact fix is already known, so it is applied directly")
             return {"tries": tries, "new_files": problem["new_files"], "proof": proof, "status": "ok"}
 
         self.log(f"Writing a fix (try {tries} of {MAX_TRIES})")
@@ -131,7 +147,7 @@ class Fixer:
             text = f"{problem['title']} (line {', '.join(map(str, problem['lines']))})\n{problem['detail']}\n{problem['reference'][:1500]}"
             focus, lines = [], problem["lines"]
         try:
-            new = self.coder.write_fix(path, source, text, focus, lines, state["feedback"])
+            new = self.coder.write_fix(path, source, text, focus, lines, state["feedback"], last_try=tries == MAX_TRIES)
             if new == source:
                 raise EditError("The change did not change anything")
         except EditError as e:
@@ -146,19 +162,24 @@ class Fixer:
                 continue
             try:
                 after = ast.parse(new)
-            except (SyntaxError, ValueError) as e:
+            except (SyntaxError, ValueError, RecursionError, MemoryError) as e:
                 return self._again(state["tries"], f"The changed file is not valid Python: {e}")
+            trick = self._not_a_real_fix(self._source(path) if path in self.scanner.files else "", new)
+            if trick and not state["problem"].get("new_files"):
+                return self._again(state["tries"], trick)
             if path in self.scanner.trees:
                 lost = self._names(self.scanner.trees[path]) - self._names(after)
                 if lost:
                     return self._again(state["tries"], f"The change removed {', '.join(sorted(lost))}. Keep everything else in place.")
 
-        with _Copy(self.scanner, state["new_files"]) as folder:
+        with ChangedCopy(self.scanner, state["new_files"]) as folder:
             scanner = RepoScanner(folder)
-            left = {self._key(i) for i in IssueScanner(scanner).find(scanner.scan()) if i["severity"] != "low"}
+            left = {self.key(i) for i in IssueScanner(scanner).find(scanner.scan()) if i["severity"] != "low"}
         proof = list(state["proof"])
-        if not self._reported(state["problem"]):
-            if self._key(state["problem"]) in left:
+        if state["problem"].get("rule") == "tidy":
+            proof.append("Only unused imports and f-strings without a value were changed")
+        elif not self._reported(state["problem"]):
+            if self.key(state["problem"]) in left:
                 return self._again(state["tries"], f"The problem is still there: {state['problem']['title']}")
             proof.append("The check that found the problem no longer finds it")
         new_problems = left - self.known
@@ -170,6 +191,8 @@ class Fixer:
     def _run_tests(self, state: FixState) -> Dict:
         """Run the new test and the project's own tests in Docker"""
         proof, unproven = list(state["proof"]), []
+        if state["problem"].get("rule") == "tidy":
+            unproven.append("Some imports are there because loading them does something. Check that none of these is needed.")
         files, path = dict(state["new_files"]), state["path"]
         own_tests = any(is_test_file(f) and re.search(r"(^|/)(test_[^/]*|[^/]*_test)\.py$", f) for f in self.scanner.files)
         try:
@@ -178,6 +201,12 @@ class Fixer:
                 self.log("Running the new test on the fixed code")
                 result = self._test(files, [state["test_path"]], path)
                 if not result["passed"]:
+                    if state["tries"] == MAX_TRIES and not state.get("new_test_used"):
+                        # When no fix can pass a test, the test itself may be wrong
+                        self.log("No fix passes this test, so the test may be wrong. Writing a new one.")
+                        return {"status": "bad test", "new_test_used": True, "test_tries": 0, "test_code": "", "feedback":
+                                "Several correct-looking fixes could not pass it, so it probably asks for the wrong result:\n"
+                                + state["test_code"] + "\n" + self._short(result["output"])}
                     return self._again(state["tries"], "The new test still fails:\n" + self._short(result["output"]))
                 proof.append("The new test passes on the fixed code")
             if own_tests:
@@ -199,11 +228,38 @@ class Fixer:
                                  + (f" ({count} already failed)" if count else ", and all pass"))
             else:
                 unproven.append("The project has no tests of its own, so nothing shows that the rest still works")
+            if self.sandbox.skipped:
+                unproven.append("These packages could not be installed for the tests: " + ", ".join(self.sandbox.skipped))
         except SandboxError as e:
             unproven.append(f"The project's tests did not run. {e}")
         return {"proof": proof, "unproven": unproven, "status": "ok"}
 
     # ---------- Helpers ----------
+
+    @staticmethod
+    def _not_a_real_fix(old: str, new: str) -> str:
+        """Notice changes that make a check pass without solving the problem"""
+        if len(SILENCERS.findall(new)) > len(SILENCERS.findall(old)):
+            return "The change only switches the check off with a comment. Solve the problem itself."
+        changes = [x for x in difflib.unified_diff(old.split("\n"), new.split("\n"), lineterm="", n=0) if x[1:].strip()]
+        removed = sum(x.startswith("-") and not x.startswith("---") for x in changes)
+        added = sum(x.startswith("+") and not x.startswith("+++") for x in changes)
+        if removed > 5 and removed > 2 * added:
+            return f"The change deletes {removed} lines and adds only {added}. Keep what the code does."
+        return ""
+
+    def _powerful_code(self, files: Dict[str, str]) -> List[str]:
+        """Calls that were not in the file before and that deserve a second look"""
+        def calls(source: str) -> Counter:
+            return Counter(name for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call)
+                           for name in [ast.unparse(node.func)] if POWERFUL.match(name))
+
+        found = []
+        for path, new in files.items():
+            if path.endswith(".py"):
+                added = calls(new) - calls(self._source(path) if path in self.scanner.trees else "")
+                found += [f"{path} now calls {name}(). Make sure that you want this." for name in sorted(added)]
+        return found
 
     @staticmethod
     def _again(tries: int, feedback: str) -> Dict:
@@ -216,7 +272,7 @@ class Fixer:
         return "number" in problem
 
     @staticmethod
-    def _key(issue: Dict) -> tuple:
+    def key(issue: Dict) -> tuple:
         return issue["file"], issue["rule"], issue["title"]
 
     @staticmethod
@@ -238,19 +294,21 @@ class Fixer:
         return path.removeprefix("src/")[:-3].replace("/", ".")
 
     def _test(self, files: Dict[str, str], tests: List[str], path: str) -> Dict:
-        with _Copy(self.scanner, files) as folder:
+        with ChangedCopy(self.scanner, files) as folder:
             return self.sandbox.run_tests(folder, tests, path.rpartition("/")[0])
 
-    def _diff(self, files: Dict[str, str]) -> str:
+    def diff(self, files: Dict[str, str]) -> str:
         parts = []
         for path, new in files.items():
             old = self._source(path) if path in self.scanner.files else ""
-            lines = difflib.unified_diff(old.splitlines(), new.splitlines(), f"a/{path}" if old else "/dev/null", f"b/{path}", lineterm="")
+            # A last line without a line break must not look like an extra empty line
+            old, new = old.removesuffix("\n"), new.removesuffix("\n")
+            lines = difflib.unified_diff(old.split("\n") if old else [], new.split("\n"), f"a/{path}" if old else "/dev/null", f"b/{path}", lineterm="")
             parts.append("\n".join(lines))
         return "\n".join(parts)
 
 
-class _Copy:
+class ChangedCopy:
     """A temporary copy of the repository with some files changed"""
 
     def __init__(self, scanner: RepoScanner, files: Dict[str, str]):
@@ -259,14 +317,25 @@ class _Copy:
 
     def __enter__(self) -> str:
         self.folder = tempfile.mkdtemp(prefix="patchcrew_")
-        shutil.copytree(self.scanner.root, self.folder, dirs_exist_ok=True, symlinks=True)
-        os.chmod(self.folder, 0o755)  # the tests run as another user
+        try:
+            self._fill()
+        except BaseException:
+            self.__exit__()
+            raise
+        return self.folder
+
+    def _fill(self) -> None:
+        # Links are left out: writing to a link would change the file it points to, outside this folder
+        shutil.copytree(self.scanner.root, self.folder, dirs_exist_ok=True, symlinks=True,
+                        ignore=lambda folder, names: [n for n in names if os.path.islink(os.path.join(folder, n))])
+        os.chmod(self.folder, 0o755)  # nosec B103: the tests in Docker run as another user and must read it
         for path, text in self.files.items():
             target = Path(self.folder, path)
+            if not target.resolve().is_relative_to(Path(self.folder).resolve()):
+                raise ValueError(f"{path} is outside the repository")
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(self.scanner.encode_exact(path, text))
         subprocess.run(["git", "add", "-A", "-N"], cwd=self.folder, capture_output=True)
-        return self.folder
 
     def __exit__(self, *_) -> None:
         def make_writable(remove, path, _):

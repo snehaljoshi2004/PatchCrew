@@ -20,7 +20,7 @@ class CodeSearch:
         output = self._run(["--json", "-F", "-i", "-w", "-e", keyword, "."])
 
         results = []
-        for line in output.splitlines():
+        for line in filter(None, output.split("\n")):
             event = json.loads(line)
             if event["type"] != "match":
                 continue
@@ -37,7 +37,7 @@ class CodeSearch:
 
     def list_files(self) -> List[str]:
         """List every Python file in the repository"""
-        return [self._clean_path(p) for p in self._run(["--files", "."]).splitlines()]
+        return [self._clean_path(p) for p in filter(None, self._run(["--files", "."]).split("\n"))]
 
     def get_file_content(self, file_path: str) -> str:
         """Read a file from the repository"""

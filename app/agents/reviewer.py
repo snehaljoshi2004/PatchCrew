@@ -3,7 +3,7 @@ from typing import Callable, Dict, List
 
 from tools.issue_scanner import IssueScanner, count_by_severity
 from tools.repo_scanner import RepoScanner
-from utils.llm import LLMError, LocalLLM
+from utils.llm import LLMError, ModelRouter
 
 # The most serious problems get an explanation; the rest are only listed
 MAX_EXPLAINED = 10
@@ -13,7 +13,7 @@ MAX_SHOWN = 25
 class ReviewerAgent:
     """Finds the problems of a repository and explains them"""
 
-    def __init__(self, llm: LocalLLM, log: Callable[[str], None] = print):
+    def __init__(self, llm: ModelRouter, log: Callable[[str], None] = print):
         self.llm = llm
         self.log = log
 
@@ -28,7 +28,7 @@ class ReviewerAgent:
         unclear = [i for i in issues if not i["detail"] and i["file"] and i["line"] and i["severity"] != "low"]
         for issue in unclear[:MAX_EXPLAINED]:
             self.log(f"Explaining {issue['file']}:{issue['line']}")
-            lines = scanner.read(issue["file"]).splitlines()
+            lines = scanner.read(issue["file"]).split("\n")
             start = max(0, issue["line"] - 6)
             code = "\n".join(f"{n}: {text}" for n, text in enumerate(lines[start:issue["line"] + 5], start + 1))
             prompt = f"""A scanning tool reported a problem in Python code.

@@ -3,7 +3,7 @@ from typing import Callable, Dict, List
 
 from tools.code_search import CodeSearch
 from tools.repo_scanner import is_test_file
-from utils.llm import LocalLLM
+from utils.llm import ModelRouter
 
 # Names from code say much more about where a bug is than ordinary words do
 CODE_NAME_WEIGHT = 5
@@ -26,7 +26,7 @@ STOP_WORDS = {
 class AnalyzerAgent:
     """Analyzes GitHub issues and finds relevant code files"""
 
-    def __init__(self, llm: LocalLLM, log: Callable[[str], None] = print):
+    def __init__(self, llm: ModelRouter, log: Callable[[str], None] = print):
         self.llm = llm
         self.log = log
 
@@ -44,6 +44,21 @@ class AnalyzerAgent:
         relevant_files = self._rank_files(text, keywords, CodeSearch(repo_path))
         self.log(f"Found {len(relevant_files)} related files")
         return {"relevant_files": relevant_files, "keywords": list(keywords)}
+
+    def kind_of(self, issue: Dict) -> str:
+        """Decide if an issue reports a bug, asks for something new, or is only a question"""
+        prompt = f"""Sort this GitHub issue into one group.
+
+Title: {issue['title']}
+Text: {issue['body'][:2000]}
+
+BUG: existing code crashes or gives a wrong result
+FEATURE: asks for something that does not exist yet
+QUESTION: asks for help, or is about the documentation
+
+Answer with one word: BUG, FEATURE or QUESTION."""
+        answer = self.llm.generate(prompt, task="explain", temperature=0, max_tokens=10).upper()
+        return next((kind for kind in ("QUESTION", "FEATURE") if kind in answer), "BUG")
 
     def _extract_keywords(self, text: str) -> Dict[str, int]:
         """Return the search keywords, each with its weight"""

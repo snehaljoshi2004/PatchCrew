@@ -7,13 +7,15 @@ import json
 import re
 import subprocess
 import sys
+import tempfile
 from collections import Counter
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
 
 from bandit.core import extension_loader
 
-from tools.repo_scanner import SIDE_FOLDERS, RepoScanner, is_test_file
+from tools.repo_scanner import MAX_FILE_BYTES, SIDE_FOLDERS, RepoScanner, is_test_file
+from utils.safe_text import SECRETS
 
 SEVERITIES = ["high", "medium", "low"]
 
@@ -35,16 +37,6 @@ PACKAGE_NAMES = {
     "pptx": "python-pptx", "psycopg2": "psycopg2-binary", "pypdf2": "pypdf2", "serial": "pyserial",
     "skimage": "scikit-image", "sklearn": "scikit-learn", "speech_recognition": "speechrecognition",
     "usb": "pyusb", "win32com": "pywin32", "win32api": "pywin32", "yaml": "pyyaml", "zmq": "pyzmq",
-}
-
-SECRETS = {
-    "GitHub token": r"gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,}",
-    "OpenAI or similar API key": r"\bsk-[A-Za-z0-9_-]{32,}",
-    "Groq API key": r"\bgsk_[A-Za-z0-9]{40,}",
-    "Hugging Face token": r"\bhf_[A-Za-z0-9]{30,}",
-    "Google API key": r"\bAIza[0-9A-Za-z_-]{35}",
-    "AWS access key": r"\bAKIA[0-9A-Z]{16}\b",
-    "private key": r"-----BEGIN [A-Z ]*PRIVATE KEY-----\s+[A-Za-z0-9+/=]{40,}",
 }
 
 ONE_PC_PATH = re.compile(r"[A-Za-z]:[\\/]+[^\\/\s:*?\"<>|]+[\\/]|/(home|Users)/[^/\s]+/")
@@ -269,7 +261,7 @@ class IssueScanner:
                 self._add("high", "The .env file is in the repository", path,
                           detail="It usually holds passwords or keys. Remove it, add it to .gitignore and replace those keys.",
                           rule="env-file")
-            if (self.scanner.root / path).stat().st_size > 1_000_000:
+            if (self.scanner.root / path).stat().st_size > MAX_FILE_BYTES:
                 continue
             text = self.scanner.read(path)
             for kind, pattern in SECRETS.items():
@@ -293,7 +285,7 @@ class IssueScanner:
         # -I keeps Python from running files of the scanned repository, for example its own json.py
         cmd = [sys.executable, "-I", "-m", name, *args]
         try:
-            result = subprocess.run(cmd, cwd=self.scanner.root, capture_output=True, encoding="utf-8",
+            result = subprocess.run(cmd, cwd=self.scanner.root.resolve(), capture_output=True, encoding="utf-8",
                                     errors="replace", timeout=180)
         except subprocess.TimeoutExpired as e:
             raise ScanError(f"{name} took longer than 3 minutes") from e
@@ -307,14 +299,24 @@ class IssueScanner:
         """Turn a tool's file name into ours; None for files that are not checked"""
         path = Path(name)
         if path.is_absolute():
-            path = path.resolve().relative_to(self.scanner.root.resolve())
+            root = self.scanner.root.resolve()
+            path = path.parent.resolve() / path.name
+            if not path.is_relative_to(root):
+                return None
+            path = path.relative_to(root)
         path = path.as_posix().removeprefix("./")
         return path if path in self.scanner.python and not is_test_file(path) else None
+
+    def _skipped(self, option: str) -> List[str]:
+        """Leave out files that are so large or deep that they would crash the tools"""
+        names = [f"./{f}".replace(",", "?") if option == "-x" else f.replace(",", "?")
+                 for f, info in self.scanner.python.items() if info["skipped"]]
+        return [option, ",".join(names)] if names else []
 
     def _run_ruff(self) -> None:
         """Ruff finds likely bugs"""
         output = self._run_tool("ruff", "check", "--isolated", "--no-cache", "--target-version", "py313",
-                                "--select", RUFF_RULES, "--ignore", RUFF_IGNORED, "--output-format", "json", ".")
+                                "--select", RUFF_RULES, "--ignore", RUFF_IGNORED, "--output-format", "json", *self._skipped("--exclude"), ".")
         for item in json.loads(output):
             path = self._path(item["filename"])
             if not path:
@@ -362,7 +364,12 @@ class IssueScanner:
 
     def _run_bandit(self) -> None:
         """Bandit finds security problems"""
-        output = self._run_tool("bandit", "-r", ".", "-ll", "-q", "-s", BANDIT_SKIPPED, "-f", "json")
+        with tempfile.TemporaryDirectory(prefix="patchcrew_") as folder:
+            # An own settings file, because Bandit would otherwise obey a .bandit file in the repository
+            settings = Path(folder, "bandit.ini")
+            settings.write_text("[bandit]\n", encoding="utf-8")
+            output = self._run_tool("bandit", "-r", ".", "-ll", "-q", "-s", BANDIT_SKIPPED, "-f", "json",
+                                    "--ini", str(settings), *self._skipped("-x"))
         for item in json.loads(output)["results"]:
             path = self._path(item["filename"])
             if path:

@@ -2,7 +2,7 @@ import re
 from typing import Callable, Dict, List
 
 from tools.repo_scanner import is_test_file
-from utils.llm import LLMError, LocalLLM
+from utils.llm import LLMError, ModelRouter
 
 # Larger projects have too many files to describe one by one
 MAX_FILES = 25
@@ -11,7 +11,7 @@ MAX_FILES = 25
 class ExplainerAgent:
     """Explains what a repository is, what its files do and how to run it"""
 
-    def __init__(self, llm: LocalLLM, log: Callable[[str], None] = print):
+    def __init__(self, llm: ModelRouter, log: Callable[[str], None] = print):
         self.llm = llm
         self.log = log
 

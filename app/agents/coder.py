@@ -2,10 +2,10 @@ import ast
 import re
 from typing import Callable, List
 
-from utils.llm import LocalLLM
+from utils.llm import ModelRouter
 
 # About as much code as fits in the prompt together with the answer
-MAX_CODE = 14_000
+MAX_CODE = 11_000
 
 
 class EditError(Exception):
@@ -15,11 +15,12 @@ class EditError(Exception):
 class CoderAgent:
     """Changes one file to fix one problem"""
 
-    def __init__(self, llm: LocalLLM, log: Callable[[str], None] = print):
+    def __init__(self, llm: ModelRouter, log: Callable[[str], None] = print):
         self.llm = llm
         self.log = log
 
-    def write_fix(self, path: str, source: str, problem: str, focus: List[str], lines: List[int], feedback: str) -> str:
+    def write_fix(self, path: str, source: str, problem: str, focus: List[str], lines: List[int], feedback: str,
+                  last_try: bool = False) -> str:
         """Ask the model for a fix and return the new content of the file"""
         prompt = f"""You fix one problem in a Python file with the smallest possible change.
 
@@ -45,7 +46,8 @@ Rules:
 - Copy the SEARCH lines exactly, with their indentation. Include enough lines to be found only once.
 - Fix only this problem. Do not rename, reformat or remove anything else, and do not write tests.
 - If you use something that is not imported yet, add the import with its own block."""
-        answer = self.llm.generate(prompt, task="fix", temperature=0.2 if not feedback else 0.5, max_tokens=2500)
+        answer = self.llm.generate(prompt, task="fix", temperature=0.2 if not feedback else 0.5, max_tokens=2500,
+                                   last_try=last_try)
         return self.apply(source, answer)
 
     @staticmethod
@@ -53,7 +55,7 @@ Rules:
         """The whole file, or only the parts that matter when it is long"""
         if len(source) <= MAX_CODE:
             return source.rstrip()
-        all_lines = source.splitlines()
+        all_lines = source.split("\n")
         tree = ast.parse(source)
         words = {w.lower() for w in focus}
         parts = []  # (importance, first line, last line)
@@ -93,7 +95,7 @@ Rules:
         if not blocks:
             raise EditError("The answer had no SEARCH/REPLACE block")
         for old, new in blocks:
-            source = cls._replace(source, old.splitlines(), new.splitlines())
+            source = cls._replace(source, old.split("\n")[:-1], new.split("\n")[:-1])
         return source
 
     @staticmethod
