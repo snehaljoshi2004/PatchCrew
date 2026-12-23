@@ -213,8 +213,8 @@ class RepoScanner:
                     info["run_from"] = info["run_from"] or "."
                 else:
                     bases = [folder, *folder.parents, Path("src")]
-                target, base = self._find_module(module, name, bases)
-                if target is None or target == path:
+                target, base = self._find_module(path, module, name, bases)
+                if target is None:
                     continue
                 # The import only works when Python starts from this parent folder
                 if not level and base in folder.parents and not info["edits_path"]:
@@ -223,16 +223,20 @@ class RepoScanner:
                     info["uses"].append(target)
                     self.python[target]["imported_by"].append(path)
 
-    def _find_module(self, module: str, name: Optional[str], bases: List[Path]) -> Tuple[Optional[str], Optional[Path]]:
+    def _find_module(
+        self, path: str, module: str, name: Optional[str], bases: List[Path]
+    ) -> Tuple[Optional[str], Optional[Path]]:
+        """Find the file that an import in `path` refers to"""
         parts = module.split(".") if module else []
         options = [parts + [name], parts] if name else [parts]
-        for base in bases:
-            for option in options:
-                if not option:
-                    continue
-                target = Path(self._normal(base.joinpath(*option)))
-                for candidate in (f"{target.as_posix()}.py", f"{target.as_posix()}/__init__.py"):
-                    if candidate in self.python:
+        for option in options:
+            if not option:
+                continue
+            for base in bases:
+                target = self._normal(base.joinpath(*option))
+                for candidate in (f"{target}.py", f"{target}/__init__.py"):
+                    # A file such as web/app.py can share its name with the package it imports
+                    if candidate in self.python and candidate != path:
                         return candidate, base
         return None, None
 
