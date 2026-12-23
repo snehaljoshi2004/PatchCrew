@@ -1,86 +1,154 @@
-from utils.llm import LocalLLM
-from utils.github_helper import GitHubHelper
-from tools.code_search import CodeSearch
+import re
 from typing import Dict, List
+
+from tools.code_search import CodeSearch
+from utils.github_helper import GitHubHelper
+from utils.llm import LocalLLM
+
+# Names from code say much more about where a bug is than ordinary words do
+CODE_NAME_WEIGHT = 5
+WORD_WEIGHT = 1
+# The file that defines a function matters more than the files that call it
+DEFINITION_BOOST = 3
+
+STOP_WORDS = {
+    "about", "actual", "after", "also", "because", "been", "before", "behavior",
+    "behaviour", "being", "bug", "cannot", "could", "current", "currently", "does",
+    "doing", "error", "expected", "file", "files", "from", "gets", "have", "instead",
+    "into", "issue", "just", "like", "line", "make", "need", "needs", "only", "please",
+    "problem", "reproduce", "result", "should", "some", "steps", "than", "that",
+    "their", "them", "then", "there", "these", "they", "this", "trying", "used",
+    "using", "want", "were", "what", "when", "where", "which", "while", "will",
+    "with", "would", "your",
+}
+
 
 class AnalyzerAgent:
     """Analyzes GitHub issues and finds relevant code files"""
-    
+
     def __init__(self, llm: LocalLLM, github: GitHubHelper):
         self.llm = llm
         self.github = github
-        
+
     def analyze_issue(self, issue: Dict, repo_path: str) -> Dict:
-        """Analyze issue and find relevant code"""
+        """Find the files related to the issue and summarise the problem"""
         print("\n🔍 Analyzing issue...")
-        
-        # Create search tool
         searcher = CodeSearch(repo_path)
-        
-        # Extract keywords from issue
-        keywords = self._extract_keywords(issue["title"], issue["body"])
-        print(f"   Extracted keywords: {keywords[:5]}...")
-        
-        # Search for relevant files
-        relevant_files = []
-        for keyword in keywords[:5]:  # Limit to first 5 keywords
-            results = searcher.search_keyword(keyword)
-            for result in results:
-                if result["file"] not in [f["file"] for f in relevant_files]:
-                    relevant_files.append(result)
-        
-        print(f"   Found {len(relevant_files)} potential matches")
-        
-        # Analyze code structure
-        code_structure = self._analyze_structure(relevant_files, searcher)
-        
+        text = f"{issue['title']}\n{issue['body']}"
+
+        keywords = self._extract_keywords(text)
+        print(f"   Keywords: {', '.join(keywords) or 'none'}")
+
+        relevant_files = self._rank_files(text, keywords, searcher)
+        print(f"   Found {len(relevant_files)} related files")
+
         return {
             "relevant_files": relevant_files,
-            "code_structure": code_structure,
-            "keywords": keywords,
-            "analysis": self._generate_analysis(issue, relevant_files, code_structure)
+            "keywords": list(keywords),
+            "analysis": self._generate_analysis(issue, relevant_files),
         }
-    
-    def _extract_keywords(self, title: str, body: str) -> List[str]:
-        """Extract important keywords from issue"""
-        text = f"{title} {body}"
-        # Simple keyword extraction (can be improved with LLM)
-        words = text.split()
-        # Filter common words and keep important ones
-        stop_words = {"the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for", "is", "was", "are"}
-        keywords = [w.strip(".,!?()[]{}") for w in words if w.lower() not in stop_words and len(w) > 3]
-        return list(dict.fromkeys(keywords))[:10]  # Unique, top 10
-    
-    def _analyze_structure(self, relevant_files: List[Dict], searcher: CodeSearch) -> Dict:
-        """Analyze code structure from found files"""
-        structure = {}
-        for result in relevant_files[:5]:  # Analyze top 5 files
-            file_path = result["file"]
-            content = searcher.get_file_content(file_path)
-            structure[file_path] = {
-                "size": len(content),
-                "line_count": len(content.split('\n')),
-                "has_class": "class " in content,
-                "has_function": "def " in content
-            }
-        return structure
-    
-    def _generate_analysis(self, issue: Dict, files: List[Dict], structure: Dict) -> str:
-        """Generate analysis using LLM"""
-        prompt = f"""
-        Analyze this GitHub issue and provide a summary of what needs to be fixed.
-        
-        Issue Title: {issue['title']}
-        Issue Body: {issue['body'][:500]}...
-        
-        Relevant files found:
-        {[f['file'] for f in files[:5]]}
-        
-        Please provide:
-        1. What is the main problem?
-        2. Which files are likely to contain the issue?
-        3. What type of fix is needed?
-        """
-        
-        response = self.llm.generate(prompt, temperature=0.3)
-        return response
+
+    def _extract_keywords(self, text: str) -> Dict[str, int]:
+        """Return the search keywords, each with its weight"""
+        text = re.sub(r"https?://\S+", " ", text)
+        text = re.sub(r"[\w./\\:-]+\.py\b", " ", text)  # handled by _is_named
+        text = re.sub(r"```\w*", " ", text)
+
+        code_names = []
+        for quoted in re.findall(r"`([^`\n]+)`", text):
+            code_names += re.findall(r"[A-Za-z_]\w*", quoted)
+        code_names += re.findall(r"\b([A-Za-z_]\w*)\(", text)            # call()
+        code_names += re.findall(r"\b[A-Za-z]\w*_\w+\b|\b_\w+\b", text)   # snake_case
+        code_names += re.findall(r"\b[A-Za-z]*[a-z0-9][A-Z]\w*\b", text)  # CamelCase
+        words = re.findall(r"\b[A-Za-z]{4,}\b", text)
+
+        keywords, seen = {}, set()
+        for names, weight, limit in ((code_names, CODE_NAME_WEIGHT, 15), (words, WORD_WEIGHT, 10)):
+            added = 0
+            for name in names:
+                key = name.lower()
+                if added == limit:
+                    break
+                if len(name) < 3 or key in seen or key in STOP_WORDS:
+                    continue
+                seen.add(key)
+                keywords[name] = weight
+                added += 1
+        return keywords
+
+    def _rank_files(self, text: str, keywords: Dict[str, int], searcher: CodeSearch) -> List[Dict]:
+        """Order files by how likely they are to contain the problem"""
+        files = {}
+
+        def entry(path: str) -> Dict:
+            return files.setdefault(path, {"file": path, "score": 0.0, "matches": []})
+
+        mentioned = [p.replace("\\", "/") for p in re.findall(r"[\w./\\:-]+\.py\b", text)]
+        named = {f for f in searcher.list_files() if self._is_named(f, mentioned)}
+        for path in named:
+            entry(path)
+
+        for keyword, weight in keywords.items():
+            matches = {}
+            for match in searcher.search_keyword(keyword):
+                matches.setdefault(match["file"], []).append(match)
+
+            definition = re.compile(rf"(async\s+)?(def|class)\s+{re.escape(keyword)}\b", re.IGNORECASE)
+            for path, lines in matches.items():
+                defined_here = any(definition.match(m["content"]) for m in lines)
+                boost = DEFINITION_BOOST if defined_here else 1
+                item = entry(path)
+                # A keyword found in few files tells us more than one found everywhere
+                item["score"] += weight * boost / len(matches)
+                item["matches"] += lines
+
+        # Files named in the issue come first, and tests come after the code they test
+        return sorted(
+            files.values(),
+            key=lambda f: (f["file"] not in named, self._is_test(f["file"]), -f["score"], f["file"]),
+        )
+
+    @staticmethod
+    def _is_named(path: str, mentioned: List[str]) -> bool:
+        """Check if the issue mentions this file, by name or by full path"""
+        return any(
+            f"/{path}".endswith(f"/{m.removeprefix('./').lstrip('/')}") or m.endswith(f"/{path}")
+            for m in mentioned
+        )
+
+    @staticmethod
+    def _is_test(path: str) -> bool:
+        *folders, name = path.split("/")
+        return (
+            "tests" in folders or "test" in folders
+            or name.startswith("test_") or name.endswith("_test.py") or name == "conftest.py"
+        )
+
+    def _generate_analysis(self, issue: Dict, files: List[Dict]) -> str:
+        """Ask the LLM what needs to be fixed"""
+        if not files:
+            return "No related Python files were found in this repository."
+
+        found = []
+        for item in files[:5]:
+            found.append(item["file"])
+            lines = {m["line_number"]: m["content"] for m in item["matches"]}
+            for number in sorted(lines)[:8]:
+                found.append(f"  line {number}: {lines[number][:150]}")
+        found_text = "\n".join(found)
+
+        prompt = f"""Analyze this GitHub issue and summarize what needs to be fixed.
+
+Issue title: {issue['title']}
+Issue body:
+{issue['body'][:3000]}
+
+Files that may be related, most likely first, with matching lines:
+{found_text}
+
+Answer briefly:
+1. What is the main problem?
+2. Which file most likely contains it?
+3. What kind of fix is needed?"""
+
+        return self.llm.generate(prompt, temperature=0.3, max_tokens=800)

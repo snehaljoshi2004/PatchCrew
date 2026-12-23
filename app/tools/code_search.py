@@ -1,74 +1,71 @@
-import subprocess
+import json
 import os
-from typing import List, Dict, Optional
-from pathlib import Path
+import subprocess
+from typing import Dict, List
+
+
+class SearchError(Exception):
+    """Raised when ripgrep is missing or fails"""
+
 
 class CodeSearch:
-    """Fast code search using ripgrep"""
-    
-    def __init__(self, repo_path: str, rg_path: str = "./rg.exe"):
+    """Searches the Python files of a repository using ripgrep"""
+
+    def __init__(self, repo_path: str):
         self.repo_path = repo_path
-        self.rg_path = rg_path
-        
-    def search_pattern(self, pattern: str, file_types: List[str] = None) -> List[Dict]:
-        """Search for pattern in codebase"""
-        cmd = [self.rg_path, pattern, self.repo_path]
-        
-        if file_types:
-            for ft in file_types:
-                cmd.extend(["-t", ft])
-        
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
-            return self._parse_results(result.stdout)
-        except subprocess.TimeoutExpired:
-            return []
-        except Exception as e:
-            print(f"Search error: {e}")
-            return []
-    
+
     def search_keyword(self, keyword: str) -> List[Dict]:
-        """Search for specific keyword in code"""
-        return self.search_pattern(keyword)
-    
-    def search_function(self, func_name: str) -> List[Dict]:
-        """Search for function definitions"""
-        pattern = f"def {func_name}\\("
-        return self.search_pattern(pattern, ["py"])
-    
-    def search_import(self, module_name: str) -> List[Dict]:
-        """Search for imports"""
-        pattern = f"import {module_name}|from {module_name} import"
-        return self.search_pattern(pattern, ["py"])
-    
-    def find_files(self, pattern: str) -> List[str]:
-        """Find files matching pattern using ripgrep's --files flag"""
-        cmd = [self.rg_path, "--files", self.repo_path, "--glob", pattern]
-        try:
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
-            return result.stdout.strip().split('\n') if result.stdout else []
-        except:
-            return []
-    
-    def _parse_results(self, output: str) -> List[Dict]:
-        """Parse ripgrep output into structured format"""
+        """Find every line that contains the keyword as a whole word"""
+        # -F: plain text, not a regex   -i: ignore case   -w: whole words only
+        output = self._run(["--json", "-F", "-i", "-w", "-e", keyword, "."])
+
         results = []
-        for line in output.strip().split('\n'):
-            if ':' in line:
-                parts = line.split(':', 2)
-                if len(parts) >= 3:
-                    results.append({
-                        "file": parts[0],
-                        "line_number": parts[1],
-                        "content": parts[2]
-                    })
+        for line in output.splitlines():
+            event = json.loads(line)
+            if event["type"] != "match":
+                continue
+            data = event["data"]
+            path = data["path"].get("text")
+            if path is None:  # file name is not valid UTF-8
+                continue
+            results.append({
+                "file": self._clean_path(path),
+                "line_number": data["line_number"],
+                "content": data["lines"].get("text", "").strip(),
+            })
         return results
-    
+
+    def list_files(self) -> List[str]:
+        """List every Python file in the repository"""
+        return [self._clean_path(p) for p in self._run(["--files", "."]).splitlines()]
+
     def get_file_content(self, file_path: str) -> str:
-        """Read file content from repo"""
-        full_path = os.path.join(self.repo_path, file_path)
+        """Read a file from the repository"""
+        with open(os.path.join(self.repo_path, file_path), "r", encoding="utf-8") as f:
+            return f.read()
+
+    def _run(self, args: List[str]) -> str:
+        """Run ripgrep inside the repository and return its output"""
+        cmd = ["rg", "--no-config", "--glob", "*.py", *args]
         try:
-            with open(full_path, 'r', encoding='utf-8', errors='ignore') as f:
-                return f.read()
-        except:
-            return ""
+            result = subprocess.run(
+                cmd, cwd=self.repo_path, capture_output=True, encoding="utf-8",
+                errors="replace", timeout=30,
+            )
+        except FileNotFoundError as e:
+            raise SearchError(
+                "Could not start ripgrep. Check that `rg --version` works and that "
+                f"this folder exists: {self.repo_path}"
+            ) from e
+        except subprocess.TimeoutExpired as e:
+            raise SearchError("ripgrep took longer than 30 seconds") from e
+
+        # 0 = matches found, 1 = no matches, anything else = error
+        if result.returncode not in (0, 1):
+            raise SearchError(f"ripgrep failed: {result.stderr.strip()}")
+        return result.stdout
+
+    @staticmethod
+    def _clean_path(path: str) -> str:
+        """Turn '.\\src\\app.py' or './src/app.py' into 'src/app.py'"""
+        return path.replace("\\", "/").removeprefix("./")
