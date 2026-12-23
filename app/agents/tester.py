@@ -13,7 +13,7 @@ class TesterAgent:
 
     def generate_tests(self, file_path: str, changes: Dict, repo_path: str) -> str:
         """Generate and run tests for the changes"""
-        print(f"\n🧪 Generating tests for {file_path}...")
+        print(f"\nGenerating tests for {file_path}...")
 
         function_names = self._extract_function_names(changes["fixed_content"])
 
@@ -77,12 +77,12 @@ Only output the test code.
         with open(test_path, "w", encoding="utf-8") as f:
             f.write(test_code)
 
-        print(f"✅ Test file created: {test_path}")
+        print(f"Test file created: {test_path}")
         return test_path
 
     def run_tests(self, test_path: str) -> Dict:
         """Run pytest on the test file"""
-        print(f"\n🏃 Running tests: {test_path}")
+        print(f"\nRunning tests: {test_path}")
 
         try:
             result = subprocess.run(
@@ -115,7 +115,7 @@ Only output the test code.
 
     def validate_fix(self, changes: Dict, test_results: Dict) -> Dict:
         """Validate if the fix works based on test results"""
-        print(f"\n🔍 Validating fix for {changes['file_path']}...")
+        print(f"\nValidating fix for {changes['file_path']}...")
 
         if test_results["success"]:
             return {
@@ -132,7 +132,7 @@ Only output the test code.
 
     def analyze_failure(self, test_results: Dict, changes: Dict) -> str:
         """Analyze test failures and suggest fixes"""
-        print(f"\n📊 Analyzing test failures...")
+        print(f"\nAnalyzing test failures...")
 
         prompt = f"""
 The following tests failed after applying code changes.

@@ -36,11 +36,14 @@ File: {issue['file']}
 Line: {issue['line']}
 Problem: {issue['title']}
 
+What the tool's documentation says about this rule:
+{issue['reference'][:2000] or 'nothing'}
+
 Code around it:
 {code[:3000]}
 
 In at most two short sentences, say what can go wrong because of this and how to fix it.
-Talk only about this problem. Answer with the sentences only."""
+The fix must follow the documentation. Talk only about this problem. Answer with the sentences only."""
             try:
                 issue["detail"] = " ".join(self.llm.generate(prompt, task="read_code", temperature=0.1, max_tokens=150).split())
             except LLMError as e:

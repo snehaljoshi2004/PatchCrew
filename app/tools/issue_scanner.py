@@ -2,6 +2,7 @@
 
 import ast
 import difflib
+import inspect
 import json
 import re
 import subprocess
@@ -9,6 +10,8 @@ import sys
 from collections import Counter
 from pathlib import Path
 from typing import Dict, Iterator, List, Optional, Tuple
+
+from bandit.core import extension_loader
 
 from tools.repo_scanner import SIDE_FOLDERS, RepoScanner, is_test_file
 
@@ -57,6 +60,7 @@ class IssueScanner:
     def __init__(self, scanner: RepoScanner):
         self.scanner = scanner
         self.issues: List[Dict] = []
+        self.references: Dict[str, str] = {}
 
     def find(self, facts: Dict) -> List[Dict]:
         self.packages = self._declared_packages()
@@ -80,10 +84,10 @@ class IssueScanner:
         )
 
     def _add(self, severity: str, title: str, file: Optional[str] = None, line: Optional[int] = None,
-             detail: str = "", rule: str = "", stops_file: bool = False) -> None:
+             detail: str = "", rule: str = "", reference: str = "", stops_file: bool = False) -> None:
         self.issues.append({
             "severity": severity, "title": title, "file": file, "line": line,
-            "detail": detail, "rule": rule, "stops_file": stops_file,
+            "detail": detail, "rule": rule, "reference": reference, "stops_file": stops_file,
         })
 
     # ---------- Imports ----------
@@ -284,7 +288,38 @@ class IssueScanner:
             broken = rule in ("invalid-syntax", "E999")
             severity = "high" if broken or rule.startswith(RUFF_HIGH) else "low" if rule in RUFF_LOW else "medium"
             title = f"Python cannot read this file: {item['message']}" if broken else item["message"]
-            self._add(severity, title, path, item["location"]["row"], rule=rule, stops_file=broken)
+            detail = self._missing_name(path, item["message"]) if rule == "F821" else ""
+            reference = "" if broken or severity == "low" else self._ruff_reference(rule)
+            self._add(severity, title, path, item["location"]["row"], detail, rule, reference, stops_file=broken)
+
+    def _ruff_reference(self, rule: str) -> str:
+        """Ruff's own explanation of a rule"""
+        if rule not in self.references:
+            self.references[rule] = json.loads(self._run_tool("ruff", "rule", rule, "--output-format", "json"))["explanation"]
+        return self.references[rule]
+
+    def _missing_name(self, path: str, message: str) -> str:
+        """Look in the rest of the project for the import that was forgotten"""
+        name = re.search(r"`(\w+)`", message)
+        if not name:
+            return ""
+        name = name[1]
+        effect = "The program crashes when it reaches this code."
+        here = Path(path).parent
+        for other, info in self.scanner.python.items():
+            if other != path and Path(other).parent == here and name in info["classes"] + info["functions"]:
+                return f"{effect} {name} exists in {other} but is not imported here."
+        imports = Counter()
+        for tree in self.scanner.trees.values():
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.Import, ast.ImportFrom)) and not getattr(node, "level", 0):
+                    for alias in node.names:
+                        if (alias.asname or alias.name) == name:
+                            source = f"from {node.module} " if isinstance(node, ast.ImportFrom) else ""
+                            imports[f"{source}import {ast.unparse(alias)}"] += 1
+        if imports:
+            return f"{effect} The import is missing. Other files here use: {imports.most_common(1)[0][0]}"
+        return ""
 
     def _run_bandit(self) -> None:
         """Bandit finds security problems"""
@@ -295,7 +330,16 @@ class IssueScanner:
                 certain = item["issue_severity"] == "HIGH" and item["issue_confidence"] != "LOW"
                 severity = "low" if item["test_id"] in BANDIT_LOW else "high" if certain else "medium"
                 self._add(severity, item["issue_text"].split("\n")[0], path,
-                          item["line_number"], rule=item["test_id"])
+                          item["line_number"], rule=item["test_id"],
+                          reference="" if severity == "low" else self._bandit_reference(item["test_id"]))
+
+    @staticmethod
+    def _bandit_reference(rule: str) -> str:
+        """Bandit's own explanation of a rule"""
+        for plugin in extension_loader.MANAGER.plugins:
+            if plugin.plugin._test_id == rule:
+                return inspect.getdoc(plugin.plugin) or inspect.getdoc(sys.modules[plugin.plugin.__module__]) or ""
+        return ""
 
 
 def count_by_severity(issues: List[Dict]) -> str:

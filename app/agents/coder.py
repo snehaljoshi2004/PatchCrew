@@ -12,7 +12,7 @@ class CoderAgent:
 
     def generate_fix(self, issue: Dict, analysis: Dict, file_content: str, file_path: str) -> Dict:
         """Generate code fix for the issue"""
-        print(f"\n💻 Generating fix for {file_path}...")
+        print(f"\nGenerating fix for {file_path}...")
 
         prompt = f"""You are a Python developer fixing a GitHub issue.
 
@@ -33,7 +33,7 @@ Make minimal changes to fix the issue."""
         response = self.llm.generate(prompt, temperature=0.2)
 
         if not response or len(response.strip()) == 0:
-            print("⚠️ LLM returned empty response, using original code")
+            print("LLM returned empty response, using original code")
             fixed_code = file_content
         else:
             fixed_code = self._extract_code(response, file_content)
@@ -84,7 +84,7 @@ Make minimal changes to fix the issue."""
 
     def write_tests(self, file_path: str, changes: Dict, repo_path: str) -> str:
         """Generate tests for the changes"""
-        print(f"\n🧪 Generating tests for {file_path}...")
+        print(f"\nGenerating tests for {file_path}...")
 
         function_names = self._extract_function_names(changes["fixed_content"])
 
@@ -130,7 +130,7 @@ Only output the test code with no explanations."""
         with open(test_path, "w", encoding="utf-8") as f:
             f.write(test_code)
 
-        print(f"✅ Test file created: {test_path}")
+        print(f"Test file created: {test_path}")
         return test_path
 
     def create_patch(self, changes: Dict) -> str:

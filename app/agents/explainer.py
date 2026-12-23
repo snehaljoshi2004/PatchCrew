@@ -120,13 +120,13 @@ def format_report(name: str, facts: Dict) -> str:
     def section(title: str) -> None:
         lines.extend(["", "=" * 60, title, "=" * 60])
 
-    section(f" {name}")
+    section(name)
     lines.append(facts["overview"])
 
-    section(" Folder structure")
+    section("Folder structure")
     lines.append(facts["tree"])
 
-    section(" What the files do")
+    section("What the files do")
     if facts["file_notes"]:
         lines += [f"• {path}\n    {note}" for path, note in facts["file_notes"].items()]
         described = [f for f, i in facts["python"].items() if not is_test_file(f) and i["outline"] and not f.endswith("__init__.py")]
@@ -135,7 +135,7 @@ def format_report(name: str, facts: Dict) -> str:
     else:
         lines.append("No Python code found. PatchCrew only explains Python files for now.")
 
-    section("  How to run it")
+    section("How to run it")
     step = 1
     for command in facts["install"]:
         lines.append(f"{step}. Install:  {command}")

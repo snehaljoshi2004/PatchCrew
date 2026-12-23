@@ -27,17 +27,17 @@ class PatchCrew:
         """Check that everything the agents need is working"""
         print("\n=== Checking setup ===")
         if not self.llm.test_connection():
-            print("❌ Ollama is not ready")
+            print("Error: Ollama is not ready")
             return False
-        print("✅ Ollama is ready")
+        print("Ollama is ready")
 
         if not self.token:
-            print("⚠️ No GITHUB_TOKEN in .env: only public repositories, with a low hourly limit")
+            print("Warning: no GITHUB_TOKEN in .env: only public repositories, with a low hourly limit")
             return True
         try:
-            print(f"✅ GitHub token works ({self.github.check_token()})")
+            print(f"GitHub token works ({self.github.check_token()})")
         except GitHubError as e:
-            print(f"❌ {e}")
+            print(f"Error: {e}")
             return False
         return True
 
@@ -48,7 +48,7 @@ class PatchCrew:
         info = self.github.get_repo_info(owner, repo)
         issue = self.github.get_issue(owner, repo, issue_number) if issue_number else None
 
-        print(f"\n📦 Cloning {info['name']}...")
+        print(f"\nCloning {info['name']}...")
         repo_path = self.github.clone_repo(info["clone_url"])
         try:
             if issue:
@@ -72,7 +72,7 @@ class PatchCrew:
         print(format_issues(issues))
 
     def _show_issue(self, issue: dict, repo_path: str) -> None:
-        print(f"📝 Issue #{issue['number']} ({issue['state']}): {issue['title']}")
+        print(f"Issue #{issue['number']} ({issue['state']}): {issue['title']}")
         analysis = AnalyzerAgent(self.llm, self.github).analyze_issue(issue, repo_path)
         print("\nMost likely files:")
         for item in analysis["relevant_files"][:5]:
@@ -91,7 +91,7 @@ class PatchCrew:
                 if url:
                     self.process(url)
             except (ValueError, GitHubError, SearchError, ScanError, LLMError) as e:
-                print(f"❌ {e}")
+                print(f"Error: {e}")
             except (KeyboardInterrupt, EOFError):
                 break
         print("\nGoodbye!")

@@ -33,7 +33,7 @@ class AnalyzerAgent:
 
     def analyze_issue(self, issue: Dict, repo_path: str) -> Dict:
         """Find the files related to the issue and summarise the problem"""
-        print("\n🔍 Analyzing issue...")
+        print("\nAnalyzing issue...")
         searcher = CodeSearch(repo_path)
         text = f"{issue['title']}\n{issue['body']}"
 
